@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -21,9 +22,10 @@ import type {
   TopicLink,
 } from '../core/model';
 import { DomNodeLayer, type NodeThumbnailInfo } from './DomNodeLayer';
-import { resolveDropTarget, type DropTarget } from './dragDrop';
-import type { EditingSession } from './editSession';
+import { isDragOriginCurrent, resolveDropTarget, type DragOrigin, type DropTarget } from './dragDrop';
+import { buildPatchGuard, type EditingSession } from './editSession';
 import type { GuardableKeyEvent } from './imeGuard';
+import { suppressPointerClick } from './suppressPointerClick';
 import { SvgEdgeLayer } from './SvgEdgeLayer';
 
 export interface ViewportSize {
@@ -33,6 +35,8 @@ export interface ViewportSize {
 
 export interface ViewportCanvasProps {
   readonly document: MindMapDocument;
+  readonly filePath: string;
+  readonly rawText: string | null;
   readonly layout: LayoutResult;
   readonly camera: CameraState;
   readonly selectedId: string | null;
@@ -71,7 +75,15 @@ export interface ViewportCanvasProps {
   readonly onDiscardEdit: (unsavedValue: string) => void;
   readonly onToggleTask: (nodeId: string) => void;
   readonly onToggleTagFilter?: (tag: string) => void;
-  readonly onReparentNode?: (nodeId: string, targetParentId: string, index: number) => void;
+  readonly onReparentNode?: (origin: DragOrigin, targetParentId: string, index: number) => void;
+}
+
+interface DragPreview {
+  readonly nodeId: string;
+  readonly label: string;
+  readonly viewportX: number;
+  readonly viewportY: number;
+  readonly dropTarget: DropTarget | null;
 }
 
 const MIN_ZOOM = 0.15;
@@ -83,6 +95,8 @@ export function clampZoom(zoom: number): number {
 
 export function ViewportCanvas({
   document,
+  filePath,
+  rawText,
   layout,
   camera,
   selectedId,
@@ -131,57 +145,92 @@ export function ViewportCanvas({
     readonly originCameraX: number;
     readonly originCameraY: number;
   } | null>(null);
-  const pendingNodeDragRef = useRef<{
+  const nodeDragRef = useRef<{
     readonly pointerId: number;
-    readonly nodeId: string;
+    readonly origin: DragOrigin;
     readonly label: string;
     readonly startClientX: number;
     readonly startClientY: number;
+    preview: DragPreview | null;
   } | null>(null);
-  const [activeNodeDrag, setActiveNodeDrag] = useState<{
-    readonly pointerId: number;
-    readonly nodeId: string;
-    readonly label: string;
-    readonly viewportX: number;
-    readonly viewportY: number;
-    readonly dropTarget: DropTarget | null;
-  } | null>(null);
-  const activeNodeDragRef = useRef(activeNodeDrag);
-  activeNodeDragRef.current = activeNodeDrag;
-  const suppressNextNodeClickRef = useRef(false);
+  const [activeNodeDrag, setActiveNodeDrag] = useState<DragPreview | null>(null);
+  const isCurrent = useCallback(
+    (origin: DragOrigin) => isDragOriginCurrent(origin, filePath, document, rawText, canEdit),
+    [filePath, document, rawText, canEdit],
+  );
 
-  const isNodeDragging = activeNodeDrag !== null;
+  const finishNodeDrag = useCallback((el: HTMLDivElement, suppressClick: boolean) => {
+    const drag = nodeDragRef.current;
+    if (!drag) return;
+    nodeDragRef.current = null;
+    if (suppressClick) suppressPointerClick(el.ownerDocument, drag.pointerId);
+    if (el.hasPointerCapture(drag.pointerId)) el.releasePointerCapture(drag.pointerId);
+    if (drag.preview) setActiveNodeDrag(null);
+  }, []);
 
-  // Cancel active node drag on Escape
-  useEffect(() => {
-    if (!isNodeDragging) return;
-    const ownerDoc = containerRef.current?.ownerDocument ?? window.document;
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    const drag = nodeDragRef.current;
+    if (el && drag && !isCurrent(drag.origin)) finishNodeDrag(el, true);
+  }, [isCurrent, finishNodeDrag]);
+
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const ownerDoc = el.ownerDocument;
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && nodeDragRef.current) {
         event.preventDefault();
         event.stopPropagation();
-        pendingNodeDragRef.current = null;
-        // No click follows a keyboard cancel, so stop suppressing node clicks now.
-        suppressNextNodeClickRef.current = false;
-        setActiveNodeDrag(null);
+        finishNodeDrag(el, true);
       }
     };
+    const handleOutsideRelease = (event: globalThis.PointerEvent): void => {
+      if (nodeDragRef.current?.pointerId !== event.pointerId) return;
+      if (!event.composedPath().includes(el)) finishNodeDrag(el, event.type === 'pointerup');
+    };
+    const handleNewPress = (event: globalThis.PointerEvent): void => {
+      // A release outside this window may never reach its document.
+      if (nodeDragRef.current?.pointerId === event.pointerId) finishNodeDrag(el, false);
+    };
     ownerDoc.addEventListener('keydown', handleKeyDown, true);
-    return () => ownerDoc.removeEventListener('keydown', handleKeyDown, true);
-  }, [isNodeDragging]);
+    ownerDoc.addEventListener('pointerdown', handleNewPress, true);
+    ownerDoc.addEventListener('pointerup', handleOutsideRelease, true);
+    ownerDoc.addEventListener('pointercancel', handleOutsideRelease, true);
+    return () => {
+      ownerDoc.removeEventListener('keydown', handleKeyDown, true);
+      ownerDoc.removeEventListener('pointerdown', handleNewPress, true);
+      ownerDoc.removeEventListener('pointerup', handleOutsideRelease, true);
+      ownerDoc.removeEventListener('pointercancel', handleOutsideRelease, true);
+      finishNodeDrag(el, true);
+    };
+  }, [finishNodeDrag]);
+
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    return () => {
+      const pan = dragStateRef.current;
+      if (pan && el?.hasPointerCapture(pan.pointerId)) el.releasePointerCapture(pan.pointerId);
+      dragStateRef.current = null;
+    };
+  }, [filePath]);
 
   const handleStartNodeDrag = useCallback(
     (nodeId: string, label: string, pointerId: number, clientX: number, clientY: number) => {
-      if (!canEdit || !onReparentNode) return;
-      pendingNodeDragRef.current = {
+      if (!canEdit || document.readOnlyReasons.length > 0 || !onReparentNode) return;
+      if (rawText === null || nodeDragRef.current) return;
+      const node = document.nodes.get(nodeId);
+      if (!node) return;
+      nodeDragRef.current = {
         pointerId,
-        nodeId,
+        origin: { filePath, document, rawText, guard: buildPatchGuard(document, node) },
         label,
         startClientX: clientX,
         startClientY: clientY,
+        preview: null,
       };
     },
-    [canEdit, onReparentNode],
+    [filePath, document, rawText, canEdit, onReparentNode],
   );
 
   useEffect(() => {
@@ -260,71 +309,40 @@ export function ViewportCanvas({
   };
 
   const handlePointerMove = (event: PointerEvent<HTMLDivElement>): void => {
-    const pending = pendingNodeDragRef.current;
-    if (pending && pending.pointerId === event.pointerId) {
-      if (event.pointerType === 'mouse' && (event.buttons & 1) === 0) {
-        pendingNodeDragRef.current = null;
+    const nodeDrag = nodeDragRef.current;
+    if (nodeDrag && nodeDrag.pointerId === event.pointerId) {
+      const mouseReleased = event.pointerType === 'mouse' && (event.buttons & 1) === 0;
+      if (!isCurrent(nodeDrag.origin) || mouseReleased) {
+        finishNodeDrag(event.currentTarget, true);
         return;
       }
-      const dist = Math.hypot(
-        event.clientX - pending.startClientX,
-        event.clientY - pending.startClientY,
-      );
-      if (dist >= 6) {
-        const rect = event.currentTarget.getBoundingClientRect();
-        const viewportX = event.clientX - rect.left;
-        const viewportY = event.clientY - rect.top;
-        const worldX = (viewportX - cameraRef.current.x) / cameraRef.current.zoom;
-        const worldY = (viewportY - cameraRef.current.y) / cameraRef.current.zoom;
-        const dropTarget = resolveDropTarget(document, layout, pending.nodeId, worldX, worldY);
-        pendingNodeDragRef.current = null;
-        suppressNextNodeClickRef.current = true;
+      if (!nodeDrag.preview) {
+        const distance = Math.hypot(
+          event.clientX - nodeDrag.startClientX,
+          event.clientY - nodeDrag.startClientY,
+        );
+        if (distance < 6) return;
         try {
           event.currentTarget.setPointerCapture(event.pointerId);
         } catch {
-          // Pointer capture may fail in synthetic pointer tests; drag still works.
+          // The pointer may already have left this window.
         }
-        setActiveNodeDrag({
-          pointerId: pending.pointerId,
-          nodeId: pending.nodeId,
-          label: pending.label,
-          viewportX,
-          viewportY,
-          dropTarget,
-        });
       }
-      return;
-    }
 
-    const currentNodeDrag = activeNodeDragRef.current;
-    if (currentNodeDrag && currentNodeDrag.pointerId === event.pointerId) {
-      if (event.pointerType === 'mouse' && (event.buttons & 1) === 0) {
-        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-          event.currentTarget.releasePointerCapture(event.pointerId);
-        }
-        // Button was released outside the map: no node click follows, so stop suppressing.
-        suppressNextNodeClickRef.current = false;
-        setActiveNodeDrag(null);
-        return;
-      }
       const rect = event.currentTarget.getBoundingClientRect();
       const viewportX = event.clientX - rect.left;
       const viewportY = event.clientY - rect.top;
       const worldX = (viewportX - cameraRef.current.x) / cameraRef.current.zoom;
       const worldY = (viewportY - cameraRef.current.y) / cameraRef.current.zoom;
-      const dropTarget = resolveDropTarget(
-        document,
-        layout,
-        currentNodeDrag.nodeId,
-        worldX,
-        worldY,
-      );
-      setActiveNodeDrag({
-        ...currentNodeDrag,
+      const nodeId = nodeDrag.origin.guard.targetNodeId;
+      nodeDrag.preview = {
+        nodeId,
+        label: nodeDrag.label,
         viewportX,
         viewportY,
-        dropTarget,
-      });
+        dropTarget: resolveDropTarget(document, layout, nodeId, worldX, worldY),
+      };
+      setActiveNodeDrag(nodeDrag.preview);
       return;
     }
 
@@ -338,26 +356,15 @@ export function ViewportCanvas({
   };
 
   const handlePointerUp = (event: PointerEvent<HTMLDivElement>): void => {
-    if (pendingNodeDragRef.current?.pointerId === event.pointerId) {
-      pendingNodeDragRef.current = null;
-    }
-
-    const currentNodeDrag = activeNodeDragRef.current;
-    if (currentNodeDrag && currentNodeDrag.pointerId === event.pointerId) {
-      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
+    const nodeDrag = nodeDragRef.current;
+    if (nodeDrag && nodeDrag.pointerId === event.pointerId) {
+      const current = isCurrent(nodeDrag.origin);
+      const target = nodeDrag.preview?.dropTarget;
+      const released = event.type === 'pointerup';
+      finishNodeDrag(event.currentTarget, released && (!current || nodeDrag.preview !== null));
+      if (released && current && target) {
+        onReparentNode?.(nodeDrag.origin, target.targetParentId, target.index);
       }
-      setActiveNodeDrag(null);
-      if (event.type === 'pointerup' && currentNodeDrag.dropTarget && onReparentNode) {
-        onReparentNode(
-          currentNodeDrag.nodeId,
-          currentNodeDrag.dropTarget.targetParentId,
-          currentNodeDrag.dropTarget.index,
-        );
-      }
-      setTimeout(() => {
-        suppressNextNodeClickRef.current = false;
-      }, 0);
       return;
     }
 
@@ -419,10 +426,7 @@ export function ViewportCanvas({
           colorStyle={colorStyle}
           draggedNodeId={activeNodeDrag?.nodeId ?? null}
           dropTarget={activeNodeDrag?.dropTarget ?? null}
-          onSelectNode={(id) => {
-            if (suppressNextNodeClickRef.current) return;
-            onSelectNode(id);
-          }}
+          onSelectNode={onSelectNode}
           onToggleCollapse={onToggleCollapse}
           onOpenPopover={onOpenPopover}
           onOpenLink={onOpenLink}

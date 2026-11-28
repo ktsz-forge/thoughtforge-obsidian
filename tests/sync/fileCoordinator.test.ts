@@ -9,7 +9,9 @@ class InMemoryHost implements ObsidianHostPort {
   readonly files = new Map<string, string>();
   editorState: 'clean' | 'dirty' | 'unknown' | 'throw' = 'clean';
   editorStateInsideProcess: 'clean' | 'dirty' | 'unknown' | 'throw' | null = null;
+  externalTextInsideProcess: string | null = null;
   processCalls = 0;
+  writes = 0;
   processDelayMs = 0;
   failNextIo = false;
 
@@ -34,12 +36,17 @@ class InMemoryHost implements ObsidianHostPort {
       this.failNextIo = false;
       throw new Error('Disk write failed');
     }
+    if (this.externalTextInsideProcess !== null) {
+      this.files.set(path, this.externalTextInsideProcess);
+      this.externalTextInsideProcess = null;
+    }
     const current = this.files.get(path);
     if (current === undefined) {
       throw new Error(`Missing file ${path}`);
     }
     const next = transform(current);
     this.files.set(path, next);
+    this.writes += 1;
   }
 
   inspectOpenMarkdownEditors(
@@ -182,6 +189,64 @@ describe('FileCoordinator', () => {
     expect(outcome.accepted).toBe(false);
     expect(outcome.rejectCode).toBe('stale-target');
     expect(host.files.get(path)).toBe('# Root\n- Externally Edited\n');
+  });
+
+  it.each([
+    { from: 'LF', to: 'CRLF', original: '\n', changed: '\r\n' },
+    { from: 'CRLF', to: 'LF', original: '\r\n', changed: '\n' },
+  ])('aborts the drag when the process callback sees $to instead of $from', async ({ original, changed }) => {
+    const host = new InMemoryHost();
+    const path = 'drag.md';
+    const lines = ['# Root', '## A', '## B', ''];
+    const raw = lines.join(original);
+    const external = lines.join(changed);
+    host.files.set(path, raw);
+    host.externalTextInsideProcess = external;
+    const doc = parseOk(raw);
+    const coordinator = new FileCoordinator(host);
+
+    const result = await coordinator.dispatchForFile(path, 'drag', {
+      type: 'reparent',
+      guard: guardFor(doc, findNode(doc, 'B')),
+      expectedRawText: raw,
+      targetParentId: doc.rootId,
+      index: 0,
+    });
+
+    expect(result).toMatchObject({ accepted: false, rejectCode: 'stale-target' });
+    expect(host.processCalls).toBe(1);
+    expect(host.writes).toBe(0);
+    expect(host.files.get(path)).toBe(external);
+    expect(coordinator.getHistoryStatus(path).undoCount).toBe(0);
+  });
+
+  it.each([
+    { action: 'reorder', parent: 'Root', expected: ['# Root', '## B', '## A', ''] },
+    { action: 'change parent', parent: 'A', expected: ['# Root', '## A', '### B', ''] },
+  ])('writes once for a drag ($action) and restores the exact Markdown on Undo', async ({ parent, expected }) => {
+    const host = new InMemoryHost();
+    const path = 'drag.md';
+    const raw = '# Root\r\n## A\r\n## B\r\n';
+    host.files.set(path, raw);
+    const doc = parseOk(raw);
+    const coordinator = new FileCoordinator(host);
+
+    const result = await coordinator.dispatchForFile(path, 'drag', {
+      type: 'reparent',
+      guard: guardFor(doc, findNode(doc, 'B')),
+      expectedRawText: raw,
+      targetParentId: findNode(doc, parent).id,
+      index: 0,
+    });
+
+    expect(result.accepted).toBe(true);
+    expect(host.writes).toBe(1);
+    expect(host.files.get(path)).toBe(expected.join('\r\n'));
+    const undo = await coordinator.undoForFile(path, 'drag');
+    expect(undo.accepted).toBe(true);
+    expect(host.writes).toBe(2);
+    expect(host.files.get(path)).toBe(raw);
+    expect(coordinator.getHistoryStatus(path).undoCount).toBe(0);
   });
 
   it('serializes concurrent writes to the same file and rejects the second stale command safely', async () => {

@@ -672,6 +672,9 @@ export class MindMapView extends FileView {
     this.reactRoot.render(
       createElement(MindMapApp, {
         filePath: activePath,
+        rawText: this.lastRenderedSnapshot?.path === activePath
+          ? this.lastRenderedSnapshot.rawText
+          : null,
         parseResult: this.parseResult,
         preferredSelection: this.lastCommandFocus,
         revealRequest: activeReveal,

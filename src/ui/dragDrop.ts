@@ -1,4 +1,28 @@
 import type { LayoutResult, MindMapDocument } from '../core/model';
+import type { PatchGuard } from '../core/patch/commands';
+
+export interface DragOrigin {
+  readonly filePath: string;
+  readonly document: MindMapDocument;
+  readonly rawText: string;
+  readonly guard: PatchGuard;
+}
+
+export function isDragOriginCurrent(
+  origin: DragOrigin,
+  filePath: string,
+  document: MindMapDocument | null,
+  rawText: string | null,
+  canEdit: boolean,
+): boolean {
+  return (
+    canEdit &&
+    origin.filePath === filePath &&
+    origin.document === document &&
+    origin.rawText === rawText &&
+    document.readOnlyReasons.length === 0
+  );
+}
 
 export type DropPlacement = 'before' | 'inside' | 'after';
 

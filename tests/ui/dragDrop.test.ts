@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { computeLayout } from '../../src/core/layout/treeLayout';
 import { parseMarkdownToMap } from '../../src/core/parser';
-import { resolveDropTarget } from '../../src/ui/dragDrop';
+import { isDragOriginCurrent, resolveDropTarget, type DragOrigin } from '../../src/ui/dragDrop';
+import { buildPatchGuard } from '../../src/ui/editSession';
 
 describe('dragDrop hit testing (M2-c)', () => {
   const md = [
@@ -81,5 +82,36 @@ describe('dragDrop hit testing (M2-c)', () => {
       targetParentId: doc.rootId,
       index: 3,
     });
+  });
+});
+
+describe('drag origin validation', () => {
+  function originFor(rawText: string): DragOrigin {
+    const parsed = parseMarkdownToMap(rawText, 'Map');
+    if (parsed.status !== 'ok') throw new Error('Expected a parsed drag fixture');
+    const document = parsed.document;
+    const source = [...document.nodes.values()].find(node => node.titleRaw === 'Source');
+    if (!source) throw new Error('Missing drag source');
+    return { filePath: 'Map.md', document, rawText, guard: buildPatchGuard(document, source) };
+  }
+
+  it('requires the displayed file, document instance and exact source text from pointer down', () => {
+    const rawText = '# Map\n## Source\n';
+    const origin = originFor(rawText);
+    const { filePath, document } = origin;
+    expect(isDragOriginCurrent(origin, filePath, document, rawText, true)).toBe(true);
+    expect(isDragOriginCurrent(origin, 'Copy.md', document, rawText, true)).toBe(false);
+    expect(isDragOriginCurrent(origin, filePath, originFor(rawText).document, rawText, true)).toBe(false);
+    expect(isDragOriginCurrent(origin, filePath, document, rawText.replaceAll('\n', '\r\n'), true)).toBe(false);
+    expect(isDragOriginCurrent(origin, filePath, null, rawText, true)).toBe(false);
+    expect(isDragOriginCurrent(origin, filePath, document, null, true)).toBe(false);
+  });
+
+  it('requires both an available edit command and a writable document', () => {
+    const writable = originFor('# Map\n## Source\n');
+    expect(isDragOriginCurrent(writable, writable.filePath, writable.document, writable.rawText, false)).toBe(false);
+    const mixed = originFor('# Map\r\n## Source\n');
+    expect(mixed.document.readOnlyReasons).toContain('mixed-line-endings');
+    expect(isDragOriginCurrent(mixed, mixed.filePath, mixed.document, mixed.rawText, true)).toBe(false);
   });
 });
