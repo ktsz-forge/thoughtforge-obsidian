@@ -211,6 +211,7 @@ export const en = {
     ioError: 'Failed to save changes to the Markdown file.',
   },
   notices: {
+    settingsPersistFailed: 'Settings were applied for this session but could not be saved.',
     selectMarkdownNote: 'Please select a Markdown (.md) note first.',
     openMapFailed: 'Could not open mind map view.',
     unsafeLinkBlocked: 'Blocked opening an unsafe link.',

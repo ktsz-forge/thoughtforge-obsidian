@@ -212,6 +212,7 @@ export const ja: Messages = {
     ioError: 'Markdown ファイルへの保存に失敗しました。',
   },
   notices: {
+    settingsPersistFailed: '設定はこのセッションに反映されましたが、保存できませんでした。',
     selectMarkdownNote: 'Markdown（.md）ノートを選択してください。',
     openMapFailed: 'マインドマップビューを開けませんでした。',
     unsafeLinkBlocked: '安全でないリンクのため起動をブロックしました。',

@@ -21,6 +21,7 @@ export class MindMapSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     const msg = this.plugin.messages.settings;
     const styles = this.plugin.messages.styles;
+    const updateSettings = (patch: Partial<PluginSettings>) => this.plugin.updateSettings(patch, this);
     containerEl.empty();
 
     new Setting(containerEl).setName(msg.heading).setHeading();
@@ -36,7 +37,7 @@ export class MindMapSettingTab extends PluginSettingTab {
           .setValue(this.plugin.mindMapSettings.themeMode)
           .onChange(async (value) => {
             if (value === 'auto' || value === 'light' || value === 'dark-solarized') {
-              await this.plugin.updateSettings({ themeMode: value });
+              await updateSettings({ themeMode: value });
             }
           }),
       );
@@ -51,7 +52,7 @@ export class MindMapSettingTab extends PluginSettingTab {
           .addOption('monochrome', styles.colorMonochrome)
           .setValue(this.plugin.mindMapSettings.colorStyle)
           .onChange(async (value) => {
-            await this.plugin.updateSettings({ colorStyle: value as ColorStyleMode });
+            await updateSettings({ colorStyle: value as ColorStyleMode });
           }),
       );
 
@@ -60,7 +61,7 @@ export class MindMapSettingTab extends PluginSettingTab {
       .setDesc(msg.rainbowDesc)
       .addToggle((toggle) =>
         toggle.setValue(this.plugin.mindMapSettings.rainbowBranches).onChange(async (value) => {
-          await this.plugin.updateSettings({ rainbowBranches: value });
+          await updateSettings({ rainbowBranches: value });
         }),
       );
 
@@ -74,7 +75,7 @@ export class MindMapSettingTab extends PluginSettingTab {
           .addOption('org-chart', styles.layoutOrgChart)
           .setValue(this.plugin.mindMapSettings.layoutMode)
           .onChange(async (value) => {
-            await this.plugin.updateSettings({ layoutMode: value as MapLayoutMode });
+            await updateSettings({ layoutMode: value as MapLayoutMode });
           }),
       );
 
@@ -88,7 +89,7 @@ export class MindMapSettingTab extends PluginSettingTab {
           .addOption('orthogonal', styles.edgeOrthogonal)
           .setValue(this.plugin.mindMapSettings.edgeStyle)
           .onChange(async (value) => {
-            await this.plugin.updateSettings({ edgeStyle: value as BranchEdgeStyle });
+            await updateSettings({ edgeStyle: value as BranchEdgeStyle });
           }),
       );
 
@@ -102,7 +103,7 @@ export class MindMapSettingTab extends PluginSettingTab {
           .addOption('grid', styles.patternGrid)
           .setValue(this.plugin.mindMapSettings.canvasPattern)
           .onChange(async (value) => {
-            await this.plugin.updateSettings({ canvasPattern: value as CanvasPattern });
+            await updateSettings({ canvasPattern: value as CanvasPattern });
           }),
       );
 
@@ -116,7 +117,7 @@ export class MindMapSettingTab extends PluginSettingTab {
           .addOption('alpha', styles.numberingAlpha)
           .setValue(this.plugin.mindMapSettings.topicNumbering)
           .onChange(async (value) => {
-            await this.plugin.updateSettings({ topicNumbering: value as TopicNumberingMode });
+            await updateSettings({ topicNumbering: value as TopicNumberingMode });
           }),
       );
 
@@ -130,7 +131,7 @@ export class MindMapSettingTab extends PluginSettingTab {
           .setValue(this.plugin.mindMapSettings.defaultOpenMode)
           .onChange(async (value) => {
             if (value === 'split' || value === 'new-tab') {
-              await this.plugin.updateSettings({
+              await updateSettings({
                 defaultOpenMode: value as PluginSettings['defaultOpenMode'],
               });
             }
@@ -146,7 +147,7 @@ export class MindMapSettingTab extends PluginSettingTab {
           .setValue(this.plugin.mindMapSettings.imeGuardWindowMs)
           .setDynamicTooltip()
           .onChange(async (value) => {
-            await this.plugin.updateSettings({ imeGuardWindowMs: value });
+            await updateSettings({ imeGuardWindowMs: value });
           }),
       );
   }
