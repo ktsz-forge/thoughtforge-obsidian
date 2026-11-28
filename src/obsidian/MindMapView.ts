@@ -29,6 +29,7 @@ import {
 } from '../ui/App';
 import { isInsideMapPopover } from '../ui/keyboardGuard';
 import type ThoughtForgePlugin from '../main';
+import { AllDraftsModal } from './AllDraftsModal';
 import { promptConfirmDeleteBranch } from './ConfirmModal';
 import {
   isStaleAsyncViewUpdate,
@@ -651,6 +652,7 @@ export class MindMapView extends FileView {
     const draftStore = this.plugin.getDraftStore();
     const metadataProvider = this.plugin.getMetadataProvider();
     const fileDrafts = activePath.length > 0 ? draftStore.listDraftsForFile(activePath) : [];
+    const rescues = draftStore.getRescues();
 
     const backEntry = this.navHistory.peekBack();
     const forwardEntry = this.navHistory.peekForward();
@@ -690,11 +692,18 @@ export class MindMapView extends FileView {
         settings: this.plugin.mindMapSettings,
         messages: this.plugin.messages,
         drafts: fileDrafts,
+        fileRescues: rescues.filter((rescue) => rescue.input.filePath === activePath),
+        allDraftCount: draftStore.getAllDrafts().length + draftStore.getPendingDeleteDrafts().length + rescues.length,
+        onOpenAllDrafts: () => new AllDraftsModal(this.app, draftStore, this.plugin.messages).open(),
+        onSaveRescueEdit: (input, token, originalText) => draftStore.saveRescueEdit(input, token, originalText),
+        onIsCurrentRescue: (token) => draftStore.isCurrentRescue(token),
+        onResolveRescue: (token) => draftStore.resolveRescue(token),
         unpersistedDraftIds: draftStore.getUnpersistedDraftIds(),
         draftRevisions: draftStore.getDraftRevisions(),
         metadataProvider,
         metadataVersion: metadataProvider.getVersion(),
-        onSaveDraft: (input: SaveDraftInput) => draftStore.saveDraft(input),
+        onSaveDraft: (input: SaveDraftInput, snapshotRevision?: number) =>
+          draftStore.saveSessionDraft(input, snapshotRevision),
         onIsLatestDraftRevision: (draftId: string, expectedRevision: number) =>
           draftStore.isLatestDraftRevision(draftId, expectedRevision),
         onGetDraftRevision: (draftId: string) => draftStore.getDraftRevision(draftId),

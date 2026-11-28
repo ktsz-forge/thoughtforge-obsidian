@@ -1,7 +1,7 @@
 import type { DraftEntry, MindMapDocument, TopicNode } from '../core/model';
 
-const MAX_DRAFTS = 50;
-const MAX_DRAFT_TEXT_CHARS = 64 * 1024;
+export const MAX_DRAFTS = 50;
+export const MAX_DRAFT_TEXT_CHARS = 64 * 1024;
 
 export interface SaveDraftInput {
   readonly filePath: string;
@@ -88,7 +88,7 @@ export function hasIdenticalStructuralSibling(doc: MindMapDocument, node: TopicN
  * Legacy drafts (e.g. from PR #6 without `targetHadIdenticalSibling`) return false and fail closed
  * whenever the document has changed since `baseContentHash`.
  */
-function hasFullCrossEditStructuralProof(entry: DraftEntry): boolean {
+function hasFullCrossEditStructuralProof(entry: DraftIdentityKey): boolean {
   return (
     entry.targetAncestorPath !== undefined &&
     entry.targetOwnRangeHash !== undefined &&
@@ -96,7 +96,7 @@ function hasFullCrossEditStructuralProof(entry: DraftEntry): boolean {
   );
 }
 
-function isSameDraftTarget(entry: DraftEntry, key: DraftIdentityKey): boolean {
+function isSameDraftTarget(entry: DraftIdentityKey, key: DraftIdentityKey): boolean {
   if (
     entry.filePath !== key.filePath ||
     entry.field !== key.field ||
@@ -140,7 +140,7 @@ function isSameDraftTarget(entry: DraftEntry, key: DraftIdentityKey): boolean {
  *      draft on a modified document, or a draft on an externally edited topic is NEVER auto-filled
  *      into the wrong topic or over edits; the user explicitly confirms via "Restore here".
  */
-export function resolveDraftTarget(doc: MindMapDocument, draft: DraftEntry): DraftResolution {
+export function resolveDraftTarget(doc: MindMapDocument, draft: DraftIdentityKey): DraftResolution {
   const candidates = [...doc.nodes.values()].filter(
     (node) => node.titleRaw === draft.targetTitleRaw,
   );
@@ -220,11 +220,56 @@ export function resolveDraftNodeId(doc: MindMapDocument, draft: DraftEntry): str
 
 export type DraftPersistHandler = (drafts: readonly DraftEntry[]) => Promise<boolean>;
 
-export interface SaveDraftResult {
+export interface RescueToken {
+  readonly rescueId: string;
+  readonly revision: number;
+}
+
+interface RescueEntry extends RescueToken {
+  readonly input: SaveDraftInput;
+  readonly capturedAt: number;
+}
+
+export type DraftOverLimitReason = 'text-too-long' | 'too-many-drafts';
+
+export interface OverLimitRescueEntry extends RescueEntry {
+  readonly reason: DraftOverLimitReason;
+  readonly limit: number;
+}
+
+interface ConcurrentEditRescueEntry extends RescueEntry {
+  readonly reason: 'concurrent-edit';
+  readonly source: RescueToken | number;
+}
+
+export type DraftRescueEntry = OverLimitRescueEntry | ConcurrentEditRescueEntry;
+
+export type SaveDraftResult =
+  | {
+      readonly status: 'saved' | 'persist-failed';
+      readonly entry: DraftEntry;
+      readonly draftRevision: number;
+    }
+  | {
+      readonly status: 'over-limit';
+      readonly reason: DraftOverLimitReason;
+      readonly limit: number;
+      readonly rescue: DraftRescueEntry;
+    };
+
+export type SaveRescueEditResult =
+  | SaveDraftResult
+  | { readonly status: 'concurrent-edit'; readonly rescue: DraftRescueEntry };
+
+export type DeleteDraftResult = { readonly status: 'deleted' | 'persist-failed' | 'noop' };
+
+export interface PendingDeleteDraft {
   readonly entry: DraftEntry;
-  readonly persisted: boolean;
-  /** Monotonic DraftStore revision assigned to this draft entry when saved. */
-  readonly draftRevision: number;
+  readonly deletedAtRev: number;
+}
+
+function sameToken(left: RescueToken, right: RescueToken): boolean {
+  return left.rescueId === right.rescueId && left.revision === right.revision;
 }
 
 function generateId(prefix: string): string {
@@ -239,6 +284,10 @@ function generateId(prefix: string): string {
  */
 export class DraftStore {
   private drafts: DraftEntry[];
+  private readonly rescues = new Map<string, DraftRescueEntry>();
+  // Keep the originating rescue version only while its exact text is the current normal draft.
+  private readonly promotedRescues = new Map<string, RescueToken>();
+  private readonly pendingDeletes = new Map<string, PendingDeleteDraft>();
   private readonly deviceId: string;
   private readonly listeners = new Set<() => void>();
   /** Monotonic local mutation counter used so older writes/commits never supersede newer drafts. */
@@ -282,6 +331,12 @@ export class DraftStore {
         persisted = false;
       }
       if (persisted) {
+        for (const [id, pending] of this.pendingDeletes) {
+          const excludesDraft = !snapshot.some((entry) => entry.draftId === id);
+          if (pending.deletedAtRev <= snapshotRev && excludesDraft) {
+            this.pendingDeletes.delete(id);
+          }
+        }
         for (const [draftId, dirtyRev] of this.dirtyRevisionByDraftId) {
           if (dirtyRev <= snapshotRev) {
             this.dirtyRevisionByDraftId.delete(draftId);
@@ -298,6 +353,30 @@ export class DraftStore {
       () => undefined,
     );
     return resultPromise;
+  }
+
+  private persistCurrent(): Promise<boolean> {
+    const result = this.enqueuePersist(this.drafts, this.revision);
+    this.emitChange();
+    return result;
+  }
+
+  getRescues(): readonly DraftRescueEntry[] {
+    return [...this.rescues.values()];
+  }
+
+  getOverLimitRescues(): readonly OverLimitRescueEntry[] {
+    return this.getRescues().filter(
+      (rescue): rescue is OverLimitRescueEntry => rescue.reason !== 'concurrent-edit',
+    );
+  }
+
+  getPendingDeleteDrafts(): readonly PendingDeleteDraft[] {
+    return [...this.pendingDeletes.values()];
+  }
+
+  isCurrentRescue(token: RescueToken): boolean {
+    return this.rescues.get(token.rescueId)?.revision === token.revision;
   }
 
   getAllDrafts(): readonly DraftEntry[] {
@@ -358,95 +437,221 @@ export class DraftStore {
     );
   }
 
-  async saveDraft(input: SaveDraftInput): Promise<SaveDraftResult> {
-    const clampedText =
-      input.text.length > MAX_DRAFT_TEXT_CHARS
-        ? input.text.slice(0, MAX_DRAFT_TEXT_CHARS)
-        : input.text;
-
-    const existingIndex = this.drafts.findIndex((entry) =>
-      isSameDraftTarget(entry, {
-        filePath: input.filePath,
-        field: input.field,
-        targetTitleRaw: input.targetTitleRaw,
-        targetHeaderLine: input.targetHeaderLine,
-        targetOwnRangeHash: input.targetOwnRangeHash,
-        targetAncestorPath: input.targetAncestorPath,
-        targetHadIdenticalSibling: input.targetHadIdenticalSibling,
-        baseContentHash: input.baseContentHash,
-      }),
-    );
-
-    const nextEntry: DraftEntry = {
-      draftId:
-        existingIndex >= 0
-          ? (this.drafts[existingIndex]?.draftId ?? generateId('draft'))
-          : generateId('draft'),
-      deviceId: this.deviceId,
-      filePath: input.filePath,
-      field: input.field,
-      targetTitleRaw: input.targetTitleRaw,
-      ...(input.targetHeaderLine !== undefined ? { targetHeaderLine: input.targetHeaderLine } : {}),
-      ...(input.targetOwnRangeHash !== undefined
-        ? { targetOwnRangeHash: input.targetOwnRangeHash }
-        : {}),
-      ...(input.targetAncestorPath !== undefined
-        ? { targetAncestorPath: [...input.targetAncestorPath] }
-        : {}),
-      ...(input.targetHadIdenticalSibling !== undefined
-        ? { targetHadIdenticalSibling: input.targetHadIdenticalSibling }
-        : {}),
-      baseContentHash: input.baseContentHash,
-      text: clampedText,
-      savedAt: Date.now(),
-    };
-
-    const nextList = [...this.drafts];
-    if (existingIndex >= 0) {
-      nextList[existingIndex] = nextEntry;
-    } else {
-      nextList.push(nextEntry);
-    }
-
-    // Evict oldest entries if cap exceeded
-    if (nextList.length > MAX_DRAFTS) {
-      nextList.sort((a, b) => b.savedAt - a.savedAt);
-      const evicted = nextList.slice(MAX_DRAFTS);
-      nextList.length = MAX_DRAFTS;
-      for (const dropped of evicted) {
-        this.dirtyRevisionByDraftId.delete(dropped.draftId);
-        this.entryRevisionByDraftId.delete(dropped.draftId);
-      }
-    }
-
-    this.drafts = nextList;
-    this.revision += 1;
-    const snapshotRev = this.revision;
-    this.dirtyRevisionByDraftId.set(nextEntry.draftId, snapshotRev);
-    this.entryRevisionByDraftId.set(nextEntry.draftId, snapshotRev);
-    this.emitChange();
-
-    const persisted = await this.enqueuePersist([...this.drafts], snapshotRev);
-    return { entry: nextEntry, persisted, draftRevision: snapshotRev };
+  private findRescueForInput(input: SaveDraftInput): OverLimitRescueEntry | undefined {
+    return this.getOverLimitRescues().find((rescue) => isSameDraftTarget(rescue.input, input));
   }
 
-  async deleteDraft(draftId: string, expectedRevision?: number): Promise<boolean> {
-    if (
-      expectedRevision !== undefined &&
-      this.entryRevisionByDraftId.get(draftId) !== expectedRevision
-    ) {
-      return false;
+  private recordRescue(rescue: DraftRescueEntry): DraftRescueEntry {
+    this.rescues.set(rescue.rescueId, rescue);
+    // A regular row may still hold older text. Preserve it, but require a fresh row action.
+    const existing = this.drafts.find((entry) => isSameDraftTarget(entry, rescue.input));
+    if (existing) this.entryRevisionByDraftId.set(existing.draftId, rescue.revision);
+    this.emitChange();
+    return rescue;
+  }
+
+  private retainConflictingEdit(source: RescueToken | number, input: SaveDraftInput): DraftRescueEntry {
+    const duplicate = this.getRescues().find(
+      (rescue) =>
+        rescue.reason === 'concurrent-edit' &&
+        (typeof source === 'number'
+          ? rescue.source === source
+          : typeof rescue.source !== 'number' && sameToken(rescue.source, source)) &&
+        isSameDraftTarget(rescue.input, input) &&
+        rescue.input.text === input.text,
+    );
+    if (duplicate) return duplicate;
+    // A detached edit must not invalidate the newer pane's active draft or rescue version.
+    const rescue: ConcurrentEditRescueEntry = {
+      rescueId: generateId('rescue'),
+      revision: ++this.revision,
+      input,
+      capturedAt: Date.now(),
+      reason: 'concurrent-edit',
+      source: typeof source === 'number' ? source : { rescueId: source.rescueId, revision: source.revision },
+    };
+    this.rescues.set(rescue.rescueId, rescue);
+    this.emitChange();
+    return rescue;
+  }
+
+  // Closing a list/editor may preserve locally edited text without starting a disk write.
+  retainRescueEdit(
+    token: RescueToken,
+    original: SaveDraftInput,
+    editedText: string,
+  ): DraftRescueEntry | null {
+    if (editedText === original.text) return null;
+    const current = this.rescues.get(token.rescueId);
+    if (current && sameToken(current, token)) {
+      if (current.input.text === editedText) return current;
+      return this.recordRescue({
+        ...current,
+        revision: ++this.revision,
+        capturedAt: Date.now(),
+        input: { ...current.input, text: editedText },
+      });
     }
-    const nextList = this.drafts.filter((entry) => entry.draftId !== draftId);
-    if (nextList.length === this.drafts.length) return false;
-    this.drafts = nextList;
+    const filePath = current?.input.filePath ?? original.filePath;
+    return this.retainConflictingEdit(token, { ...original, filePath, text: editedText });
+  }
+
+  async saveRescueEdit(
+    input: SaveDraftInput,
+    token: RescueToken,
+    originalText?: string,
+  ): Promise<SaveRescueEditResult | null> {
+    const current = this.rescues.get(token.rescueId);
+    if (current && sameToken(current, token)) {
+      // The editor can outlive a file rename while its captured token remains valid.
+      return this.saveInput({ ...input, filePath: current.input.filePath }, current);
+    }
+    const promotedId = this.findPromotedDraftId(token);
+    const promoted = this.drafts.find((entry) => entry.draftId === promotedId);
+    if (promoted && !this.findRescueForInput(promoted)) {
+      return this.saveInput({ ...input, filePath: promoted.filePath });
+    }
+    if (originalText === undefined || originalText === input.text) return null;
+    const filePath = current?.input.filePath ?? promoted?.filePath ?? input.filePath;
+    const rescue = this.retainConflictingEdit(token, { ...input, filePath });
+    return { status: 'concurrent-edit', rescue };
+  }
+
+  async saveSessionDraft(input: SaveDraftInput, startRevision?: number): Promise<SaveRescueEditResult> {
+    if (startRevision !== undefined) {
+      const draft = this.drafts.find((entry) => isSameDraftTarget(entry, input));
+      const draftRevision = draft ? this.getDraftRevision(draft.draftId) : undefined;
+      const rescue = this.findRescueForInput(input);
+      const newerDelete = this.getPendingDeleteDrafts().some(
+        (pending) => pending.deletedAtRev > startRevision && isSameDraftTarget(pending.entry, input),
+      );
+      if ((draftRevision ?? 0) > startRevision || (rescue?.revision ?? 0) > startRevision || newerDelete) {
+        return { status: 'concurrent-edit', rescue: this.retainConflictingEdit(startRevision, input) };
+      }
+    }
+    return this.saveDraft(input);
+  }
+
+  saveDraft(input: SaveDraftInput): Promise<SaveDraftResult> {
+    return this.saveInput(input);
+  }
+
+  async retryRescue(token: RescueToken, editedText?: string): Promise<SaveDraftResult | null> {
+    const current = this.rescues.get(token.rescueId);
+    if (!current || !sameToken(current, token)) return null;
+    const input = editedText === undefined ? current.input : { ...current.input, text: editedText };
+    return this.saveInput(input, current);
+  }
+
+  private async saveInput(input: SaveDraftInput, source?: DraftRescueEntry): Promise<SaveDraftResult> {
+    const existingIndex = this.drafts.findIndex((entry) => isSameDraftTarget(entry, input));
+    const textTooLong = input.text.length > MAX_DRAFT_TEXT_CHARS;
+    if (textTooLong || (existingIndex < 0 && this.drafts.length >= MAX_DRAFTS)) {
+      const reason = textTooLong ? 'text-too-long' : 'too-many-drafts';
+      const limit = textTooLong ? MAX_DRAFT_TEXT_CHARS : MAX_DRAFTS;
+      const previous = source ?? this.findRescueForInput(input);
+      if (source && source.input.text === input.text && isSameDraftTarget(source.input, input)) {
+        return { status: 'over-limit', reason, limit, rescue: source };
+      }
+      const base: RescueEntry = {
+        rescueId: previous?.rescueId ?? generateId('rescue'),
+        revision: ++this.revision,
+        capturedAt: Date.now(),
+        input,
+      };
+      const rescue: DraftRescueEntry = previous?.reason === 'concurrent-edit'
+        ? { ...base, reason: 'concurrent-edit', source: previous.source }
+        : { ...base, reason, limit };
+      this.recordRescue(rescue);
+      return { status: 'over-limit', reason, limit, rescue };
+    }
+
+    const previous = this.drafts[existingIndex];
+    const entry: DraftEntry = {
+      ...input,
+      draftId: previous?.draftId ?? generateId('draft'),
+      deviceId: this.deviceId,
+      savedAt: Date.now(),
+    };
+    this.drafts = [...this.drafts];
+    if (previous) this.drafts[existingIndex] = entry;
+    else this.drafts.push(entry);
+    const draftRevision = ++this.revision;
+    // Keep independently rescued text available. An older list/editor must not overwrite this edit.
+    for (const [id, rescue] of this.rescues) {
+      if (id !== source?.rescueId && isSameDraftTarget(rescue.input, input)) {
+        this.rescues.set(id, { ...rescue, revision: draftRevision });
+      }
+    }
+    this.entryRevisionByDraftId.set(entry.draftId, draftRevision);
+    this.dirtyRevisionByDraftId.set(entry.draftId, draftRevision);
+    this.promotedRescues.delete(entry.draftId);
+    if (source) {
+      this.rescues.delete(source.rescueId);
+      if (source.input.text === input.text) {
+        this.promotedRescues.set(entry.draftId, {
+          rescueId: source.rescueId,
+          revision: source.revision,
+        });
+      }
+    }
+    const persisted = await this.persistCurrent();
+    return { status: persisted ? 'saved' : 'persist-failed', entry, draftRevision };
+  }
+
+  async retryDraft(draftId: string, expectedRevision: number): Promise<SaveDraftResult | null> {
+    const entry = this.drafts.find((draft) => draft.draftId === draftId);
+    if (
+      !entry ||
+      this.getDraftRevision(draftId) !== expectedRevision ||
+      !this.dirtyRevisionByDraftId.has(draftId)
+    ) {
+      return null;
+    }
+    const persisted = await this.persistCurrent();
+    return { status: persisted ? 'saved' : 'persist-failed', entry, draftRevision: expectedRevision };
+  }
+
+  discardRescue(token: RescueToken): DeleteDraftResult {
+    if (!this.isCurrentRescue(token)) return { status: 'noop' };
+    this.rescues.delete(token.rescueId);
+    this.emitChange();
+    return { status: 'deleted' };
+  }
+
+  private findPromotedDraftId(token: RescueToken): string | undefined {
+    for (const [draftId, source] of this.promotedRescues) {
+      if (sameToken(source, token)) return draftId;
+    }
+    return undefined;
+  }
+
+  async resolveRescue(token: RescueToken): Promise<DeleteDraftResult> {
+    const discarded = this.discardRescue(token);
+    if (discarded.status === 'deleted') return discarded;
+    const draftId = this.findPromotedDraftId(token);
+    return draftId ? this.deleteDraft(draftId, this.getDraftRevision(draftId)) : { status: 'noop' };
+  }
+
+  async deleteDraft(draftId: string, expectedRevision?: number): Promise<DeleteDraftResult> {
+    if (expectedRevision !== undefined && this.getDraftRevision(draftId) !== expectedRevision) {
+      return { status: 'noop' };
+    }
+    const entry = this.drafts.find((draft) => draft.draftId === draftId);
+    if (!entry) return { status: 'noop' };
+    this.drafts = this.drafts.filter((draft) => draft.draftId !== draftId);
     this.dirtyRevisionByDraftId.delete(draftId);
     this.entryRevisionByDraftId.delete(draftId);
-    this.revision += 1;
-    const snapshotRev = this.revision;
-    this.emitChange();
-    await this.enqueuePersist([...this.drafts], snapshotRev);
-    return true;
+    this.promotedRescues.delete(draftId);
+    this.pendingDeletes.set(draftId, { entry, deletedAtRev: ++this.revision });
+    const persisted = await this.persistCurrent();
+    return { status: persisted ? 'deleted' : 'persist-failed' };
+  }
+
+  async retryDiscardDraft(draftId: string, deletedAtRev: number): Promise<DeleteDraftResult> {
+    if (this.pendingDeletes.get(draftId)?.deletedAtRev !== deletedAtRev) return { status: 'noop' };
+    const persisted = await this.persistCurrent();
+    return { status: persisted ? 'deleted' : 'persist-failed' };
   }
 
   async deleteMatchingDraft(
@@ -459,7 +664,7 @@ export class DraftStore {
     baseContentHash?: string,
     targetHadIdenticalSibling?: boolean,
     maxRevision?: number,
-  ): Promise<boolean> {
+  ): Promise<DeleteDraftResult> {
     const existing = this.findDraft(
       filePath,
       field,
@@ -470,32 +675,39 @@ export class DraftStore {
       baseContentHash,
       targetHadIdenticalSibling,
     );
-    if (!existing) return false;
+    if (!existing) return { status: 'noop' };
     const currentRev = this.entryRevisionByDraftId.get(existing.draftId) ?? 0;
     if (maxRevision !== undefined && currentRev > maxRevision) {
-      return false;
+      return { status: 'noop' };
     }
     return this.deleteDraft(existing.draftId, currentRev);
   }
 
   async renameFilePath(oldPath: string, newPath: string): Promise<void> {
     if (oldPath === newPath) return;
-    let changed = false;
-    const nextList = this.drafts.map((entry) => {
-      if (entry.filePath !== oldPath) return entry;
-      changed = true;
-      return { ...entry, filePath: newPath };
-    });
-    if (!changed) return;
-    this.drafts = nextList;
-    this.revision += 1;
-    const snapshotRev = this.revision;
-    for (const entry of nextList) {
-      if (entry.filePath === newPath) {
-        this.dirtyRevisionByDraftId.set(entry.draftId, snapshotRev);
+    let memoryChanged = false;
+    for (const [id, rescue] of this.rescues) {
+      if (rescue.input.filePath === oldPath) {
+        this.rescues.set(id, { ...rescue, input: { ...rescue.input, filePath: newPath } });
+        memoryChanged = true;
       }
     }
-    this.emitChange();
-    await this.enqueuePersist([...this.drafts], snapshotRev);
+    for (const [id, pending] of this.pendingDeletes) {
+      if (pending.entry.filePath === oldPath) {
+        this.pendingDeletes.set(id, { ...pending, entry: { ...pending.entry, filePath: newPath } });
+        memoryChanged = true;
+      }
+    }
+    if (!this.drafts.some((entry) => entry.filePath === oldPath)) {
+      if (memoryChanged) this.emitChange();
+      return;
+    }
+    const snapshotRev = ++this.revision;
+    this.drafts = this.drafts.map((entry) => {
+      if (entry.filePath !== oldPath) return entry;
+      this.dirtyRevisionByDraftId.set(entry.draftId, snapshotRev);
+      return { ...entry, filePath: newPath };
+    });
+    await this.persistCurrent();
   }
 }

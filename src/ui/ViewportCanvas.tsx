@@ -68,7 +68,7 @@ export interface ViewportCanvasProps {
   ) => void;
   readonly inlineSplitTriggerRef?: MutableRefObject<((event: GuardableKeyEvent) => boolean) | null>;
   readonly onCancelEdit: () => void;
-  readonly onDiscardEdit: (unsavedValue: string) => void;
+  readonly onDiscardEdit: (session: EditingSession, unsavedValue: string) => void;
   readonly onToggleTask: (nodeId: string) => void;
   readonly onToggleTagFilter?: (tag: string) => void;
   readonly onReparentNode?: (nodeId: string, targetParentId: string, index: number) => void;
