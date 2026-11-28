@@ -600,10 +600,11 @@ export class MindMapView extends FileView {
 
   private async copyBranchSubtree(node: TopicNode): Promise<boolean> {
     const rawText = this.lastRenderedSnapshot?.rawText;
-    if (rawText === undefined || node.kind === 'central-virtual') {
+    const parsed = this.parseResult;
+    if (rawText === undefined || parsed?.status !== 'ok' || parsed.document.nodes.get(node.id) !== node) {
       return false;
     }
-    const subtree = extractSubtreeMarkdown(rawText, node);
+    const subtree = extractSubtreeMarkdown(rawText, node, parsed.document);
     if (subtree.trim().length === 0) {
       return false;
     }

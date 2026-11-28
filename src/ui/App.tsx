@@ -1345,10 +1345,7 @@ export function MindMapApp({
   const handleCopyBranch = useCallback(async (): Promise<void> => {
     if (!doc || effectiveSelectedId === null || !onCopyBranchSubtree) return;
     const node = doc.nodes.get(effectiveSelectedId);
-    if (!node || node.id === doc.rootId || node.kind === 'central-virtual') {
-      onNotify?.(messages.edit.cannotModifyRoot);
-      return;
-    }
+    if (!node) return;
     const originFilePath = filePathRef.current;
     const copied = await onCopyBranchSubtree(node);
     if (copied && filePathRef.current === originFilePath) {

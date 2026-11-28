@@ -1281,9 +1281,15 @@ function isDescendantOrSelf(
 /**
  * Extracts the exact Markdown lines belonging to a topic subtree (used for branch copy/cut).
  */
-export function extractSubtreeMarkdown(rawText: string, node: TopicNode): string {
+export function extractSubtreeMarkdown(rawText: string, node: TopicNode, document?: MindMapDocument): string {
   const lfText = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const lineIndex = indexLfLines(lfText);
+  if (document && node.id === document.rootId) {
+    return node.childIds.flatMap((id) => {
+      const child = document.nodes.get(id);
+      return child ? lineIndex.lines.slice(child.subtreeRange.startLine, child.subtreeRange.endLine) : [];
+    }).join('\n');
+  }
   return lineIndex.lines.slice(node.subtreeRange.startLine, node.subtreeRange.endLine).join('\n');
 }
 
