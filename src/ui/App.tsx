@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useDeferredValue,
   useMemo,
   useRef,
   useState,
@@ -23,7 +24,8 @@ import type {
 import type { SemanticCommand } from '../core/patch/commands';
 import {
   computeDepthCollapsedIds,
-  computeVisibilityAndEmphasis,
+  computeVisibleTreeState,
+  computeFocusDimming,
   hasActiveStructuredFilter,
 } from '../core/view/filterFocus';
 import { resolveArrowNavigation, type ArrowDirection } from '../core/view/navigation';
@@ -111,6 +113,7 @@ export interface MapRevealRequest {
 }
 
 export interface MindMapAppProps {
+  readonly onLayoutCompute?: () => void;
   readonly filePath: string;
   readonly parseResult: ParseResult;
   readonly preferredSelection?: { readonly doc: MindMapDocument; readonly nodeId: string } | null;
@@ -186,6 +189,7 @@ function buildHistoryAnchor(doc: MindMapDocument, node: TopicNode): MapHistoryAn
 }
 
 export function MindMapApp({
+  onLayoutCompute,
   filePath,
   parseResult,
   preferredSelection = null,
@@ -556,35 +560,30 @@ export function MindMapApp({
     return metadataProvider.getFreshness(filePath, doc.contentHash);
   }, [popoverOpen, doc, metadataProvider, filePath, metadataVersion]);
 
-  const visibility = useMemo(() => {
-    if (!doc) return null;
-    return computeVisibilityAndEmphasis(doc, {
-      baseCollapsedIds,
-      focusMode,
-      selectedId: effectiveSelectedId,
-      filterQuery,
-      structuredFilter,
-      userOpenedDuringFilterIds,
-    });
-  }, [
-    doc,
+  const deferredFilterQuery = useDeferredValue(filterQuery.trim().toLowerCase());
+  const visibility = useMemo(() => doc && computeVisibleTreeState(doc, {
     baseCollapsedIds,
-    focusMode,
-    effectiveSelectedId,
-    filterQuery,
+    filterQuery: deferredFilterQuery,
     structuredFilter,
     userOpenedDuringFilterIds,
-  ]);
+  }), [doc, baseCollapsedIds, deferredFilterQuery, structuredFilter, userOpenedDuringFilterIds]);
 
+  const selectedForFocus = focusMode.kind === 'follow' ? effectiveSelectedId : null;
+  const dimmedNodeIds = useMemo(() => doc && visibility &&
+    computeFocusDimming(doc, visibility, focusMode, selectedForFocus),
+    [doc, visibility, focusMode, selectedForFocus]);
+
+  const visibleNodeIds = visibility?.visibleNodeIds;
   const layout = useMemo(() => {
-    if (!doc || !visibility) return null;
-    return computeLayout(doc, visibility.visibleNodeIds, undefined, undefined, {
+    if (!doc || !visibleNodeIds) return null;
+    onLayoutCompute?.();
+    return computeLayout(doc, visibleNodeIds, undefined, undefined, {
       layoutMode: settings.layoutMode,
       edgeStyle: settings.edgeStyle,
       numberingLabels,
       thumbnailNodeIds,
     });
-  }, [doc, visibility, settings.layoutMode, settings.edgeStyle, numberingLabels, thumbnailNodeIds]);
+  }, [doc, visibleNodeIds, settings.layoutMode, settings.edgeStyle, numberingLabels, thumbnailNodeIds, onLayoutCompute]);
 
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
@@ -845,7 +844,7 @@ export function MindMapApp({
   const handleFilterChange = useCallback((nextQuery: string) => {
     setFilterQuery(nextQuery);
     if (nextQuery.trim().length === 0) {
-      setUserOpenedDuringFilterIds(new Set());
+      setUserOpenedDuringFilterIds(previous => previous.size === 0 ? previous : new Set());
     }
   }, []);
 
@@ -2101,7 +2100,7 @@ export function MindMapApp({
     );
   }
 
-  if (!doc || !visibility || !layout) {
+  if (!doc || !visibility || !dimmedNodeIds || !layout) {
     return null;
   }
 
@@ -2159,7 +2158,7 @@ export function MindMapApp({
           tagFilterTooltip={messages.popover.filterByTagTooltip}
           activeTagFilter={structuredFilter.tag}
           canEdit={onDispatchCommand !== undefined}
-          dimmedNodeIds={visibility.dimmedNodeIds}
+          dimmedNodeIds={dimmedNodeIds}
           matchedNodeIds={visibility.matchedNodeIds}
           effectiveCollapsedIds={visibility.effectiveCollapsedIds}
           numberingLabels={numberingLabels}

@@ -28,6 +28,8 @@ interface FileHistoryState {
 }
 
 export interface FileCoordinatorOptions {
+  readonly maxInactiveHistoryFiles?: number;
+  readonly maxTotalInactiveHistoryChars?: number;
   readonly maxHistoryEntries?: number;
   readonly maxHistoryCharsPerFile?: number;
 }
@@ -60,12 +62,13 @@ function resolveFocusNodeId(doc: MindMapDocument, preferredHeaderLine: number): 
 export class FileCoordinator {
   private readonly queues = new Map<string, Promise<void>>();
   private readonly histories = new Map<string, FileHistoryState>();
+  private pinnedFiles = new Set<string>();
   private readonly maxHistoryEntries: number;
   private readonly maxHistoryCharsPerFile: number;
 
   constructor(
     private readonly host: ObsidianHostPort,
-    options?: FileCoordinatorOptions,
+    private readonly options?: FileCoordinatorOptions,
   ) {
     this.maxHistoryEntries = options?.maxHistoryEntries ?? DEFAULT_MAX_HISTORY_ENTRIES;
     this.maxHistoryCharsPerFile =
@@ -90,12 +93,49 @@ export class FileCoordinator {
     };
   }
 
+  touchFile(filePath: string): void {
+    const state = this.histories.get(filePath);
+    if (state) {
+      // Map iteration order is least to most recently used.
+      this.histories.delete(filePath);
+      this.histories.set(filePath, state);
+    }
+  }
+
+  setPinnedFiles(paths: ReadonlySet<string>): void {
+    this.pinnedFiles = new Set(paths);
+    this.trimInactiveHistories();
+  }
+
+  private trimInactiveHistories(): void {
+    const inactive = new Map<string, number>();
+    let total = 0;
+    for (const [path, state] of this.histories) {
+      if (this.pinnedFiles.has(path) || this.queues.has(path)) continue;
+      let cost = 0;
+      for (const stack of [state.undoStack, state.redoStack]) {
+        for (const entry of stack) cost += entry.charCost;
+      }
+      inactive.set(path, cost);
+      total += cost;
+    }
+    let count = inactive.size;
+    for (const [path, cost] of inactive) {
+      if (count <= (this.options?.maxInactiveHistoryFiles ?? 10) &&
+          total <= (this.options?.maxTotalInactiveHistoryChars ?? 15_000_000)) break;
+      this.histories.delete(path);
+      total -= cost;
+      count -= 1;
+    }
+  }
+
   clearHistory(filePath: string): void {
     this.histories.delete(filePath);
   }
 
   renameHistoryPath(oldPath: string, newPath: string): void {
     if (oldPath === newPath) return;
+    if (this.pinnedFiles.delete(oldPath)) this.pinnedFiles.add(newPath);
     const existing = this.histories.get(oldPath);
     if (!existing) return;
     this.histories.delete(oldPath);
@@ -136,13 +176,14 @@ export class FileCoordinator {
       () => undefined,
     );
     this.queues.set(filePath, queueTail);
-    void queueTail.finally(() => {
+    return runTask.finally(() => {
+      this.touchFile(filePath);
       if (this.queues.get(filePath) === queueTail) {
         this.queues.delete(filePath);
+        this.trimInactiveHistories();
       }
     });
 
-    return runTask;
   }
 
   private getOrCreateHistory(filePath: string): FileHistoryState {

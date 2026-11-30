@@ -51,6 +51,24 @@ function makeFakeTFile(filePath: string): TFile {
 }
 
 describe('ObsidianMetadataProvider (M4-b)', () => {
+  it('retains backlink targets until delete or rename has captured the affected views', () => {
+    const source = makeFakeTFile('X.md');
+    const resolvedLinks: Record<string, Record<string, number>> = { 'X.md': { 'A.md': 1 } };
+    const provider = new ObsidianMetadataProvider(createMockApp({
+      files: new Map([[source.path, source]]), resolvedLinks,
+      fileCaches: new Map(), resourceSuffixByPath: new Map(),
+    }));
+    const opened = ['A.md', 'B.md'];
+    provider.getBacklinks('A.md');
+    delete resolvedLinks['X.md'];
+    expect(provider.affectedPaths('X.md', opened)).toEqual(['A.md']);
+    provider.renamePath('X.md', 'Y.md');
+    expect(provider.affectedPaths('X.md', opened)).toEqual([]);
+    expect(provider.affectedPaths('Y.md', opened)).toEqual(['A.md']);
+    provider.removePath('Y.md');
+    expect(provider.affectedPaths('Y.md', opened)).toEqual([]);
+  });
+
   it('increments version via bumpVersion() and returns refreshed resource URLs after image overwrite', () => {
     const noteFile = makeFakeTFile('note.md');
     const imgFile = makeFakeTFile('assets/pic.png');

@@ -25,6 +25,28 @@ import type {
 export class ObsidianMetadataProvider implements NodeMetadataProvider {
   private readonly updatingPaths = new Set<string>();
   private version = 0;
+  private readonly backlinkSources = new Map<string, Set<string>>();
+
+  affectedPaths(source: string, opened: readonly string[]): string[] {
+    const current = this.app.metadataCache.resolvedLinks[source];
+    return opened.filter(path => path === source || (current?.[path] ?? 0) > 0 ||
+      this.backlinkSources.get(path)?.has(source));
+  }
+
+  pruneResolvedSource(source: string): void {
+    const current = this.app.metadataCache.resolvedLinks[source];
+    for (const [target, sources] of this.backlinkSources) {
+      if (!current?.[target]) sources.delete(source);
+    }
+  }
+
+  forgetBacklinks(target: string): void {
+    this.backlinkSources.delete(target);
+  }
+
+  isUpdating(path: string): boolean {
+    return this.updatingPaths.has(path);
+  }
 
   constructor(private readonly app: App) {}
 
@@ -38,24 +60,30 @@ export class ObsidianMetadataProvider implements NodeMetadataProvider {
 
   markFileFresh(filePath: string): void {
     this.updatingPaths.delete(filePath);
-    this.version += 1;
   }
 
   markAllFresh(): void {
     this.updatingPaths.clear();
-    this.version += 1;
   }
 
   renamePath(oldPath: string, newPath: string): void {
     if (this.updatingPaths.delete(oldPath)) {
       this.updatingPaths.add(newPath);
     }
-    this.version += 1;
+    const sources = this.backlinkSources.get(oldPath);
+    if (sources) {
+      this.backlinkSources.delete(oldPath);
+      this.backlinkSources.set(newPath, sources);
+    }
+    for (const tracked of this.backlinkSources.values()) {
+      if (tracked.delete(oldPath)) tracked.add(newPath);
+    }
   }
 
   removePath(deletedPath: string): void {
     this.updatingPaths.delete(deletedPath);
-    this.version += 1;
+    this.backlinkSources.delete(deletedPath);
+    for (const tracked of this.backlinkSources.values()) tracked.delete(deletedPath);
   }
 
   bumpVersion(): void {
@@ -230,6 +258,7 @@ export class ObsidianMetadataProvider implements NodeMetadataProvider {
       });
     }
 
+    this.backlinkSources.set(filePath, new Set(results.map(item => item.sourcePath)));
     return sortBacklinks(results);
   }
 }

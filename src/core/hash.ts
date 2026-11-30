@@ -1,7 +1,18 @@
-const textEncoder = new TextEncoder();
-
 export function utf8ByteLength(text: string): number {
-  return textEncoder.encode(text).byteLength;
+  let bytes = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const unit = text.charCodeAt(index);
+    if (unit <= 0x7f) bytes += 1;
+    else if (unit <= 0x7ff) bytes += 2;
+    else {
+      const next = text.charCodeAt(index + 1);
+      if (unit >= 0xd800 && unit <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else bytes += 3;
+    }
+  }
+  return bytes;
 }
 
 /**

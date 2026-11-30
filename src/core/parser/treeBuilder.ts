@@ -561,7 +561,11 @@ export function buildMindMapDocument(
             endLine: Math.max(mutable.headerLine + 1, mutable.lastOwnedLine + 1),
           };
 
-    const ownSlice = lines.slice(subtreeRange.startLine, subtreeRange.endLine).join('\n');
+    const lastLine = subtreeRange.endLine - 1;
+    const ownSlice = lastLine < subtreeRange.startLine ? '' : lfText.slice(
+      lineStartOffsets[subtreeRange.startLine],
+      (lineStartOffsets[lastLine] ?? 0) + (lines[lastLine]?.length ?? 0),
+    );
 
     finalizedNodes.set(id, {
       id: mutable.id,

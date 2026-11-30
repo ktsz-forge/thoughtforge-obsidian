@@ -4,6 +4,7 @@ import {
   Notice,
   Scope,
   TFile,
+  type ViewStateResult,
   type WorkspaceLeaf,
 } from 'obsidian';
 import { createElement } from 'react';
@@ -415,7 +416,29 @@ export class MindMapView extends FileView {
     }
   }
 
+  private layoutComputeCount = 0;
+  private readonly recordLayoutCompute = (): void => { this.layoutComputeCount += 1; };
+
+  getLayoutComputeCount(): number {
+    return this.layoutComputeCount;
+  }
+
+  private fileStateChanges = 0;
+
+  override async setState(state: unknown, result: ViewStateResult): Promise<void> {
+    this.fileStateChanges += 1;
+    try {
+      await super.setState(state, result);
+    } finally {
+      this.fileStateChanges -= 1;
+      if (this.fileStateChanges === 0 && this.file === null) {
+        this.plugin.trackHistoryView(this, null);
+      }
+    }
+  }
+
   async onLoadFile(file: TFile): Promise<void> {
+    this.plugin.trackHistoryView(this, file);
     if (!this.suppressNextLoadHistoryRecord) {
       this.navHistory.recordVisit({ filePath: file.path });
     }
@@ -564,6 +587,8 @@ export class MindMapView extends FileView {
   }
 
   async onUnloadFile(file: TFile): Promise<void> {
+    // During setState, onLoadFile replaces the old pin before trimming history.
+    if (this.fileStateChanges === 0) this.plugin.trackHistoryView(this, null);
     this.loadSequence += 1;
     this.parseResult = null;
     this.lastCommandFocus = null;
@@ -577,6 +602,7 @@ export class MindMapView extends FileView {
   }
 
   async onClose(): Promise<void> {
+    this.plugin.trackHistoryView(this, null);
     this.loadSequence += 1;
     this.parseResult = null;
     this.lastCommandFocus = null;
@@ -671,6 +697,7 @@ export class MindMapView extends FileView {
 
     this.reactRoot.render(
       createElement(MindMapApp, {
+        onLayoutCompute: this.recordLayoutCompute,
         filePath: activePath,
         parseResult: this.parseResult,
         preferredSelection: this.lastCommandFocus,

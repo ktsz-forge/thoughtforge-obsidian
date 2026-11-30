@@ -151,14 +151,48 @@ export default class ThoughtForgePlugin extends Plugin {
     return this.metadataProvider;
   }
 
-  private scheduleMetadataRefresh(): void {
+  private readonly pendingRefreshPaths = new Set<string>();
+  private refreshEveryPath = false;
+
+  private openMapPaths(): string[] {
+    return Array.from(this.historyViews.values(), file => file.path);
+  }
+
+  private scheduleMetadataRefresh(paths?: readonly string[]): void {
+    if (paths?.length === 0) return;
+    if (paths) {
+      for (const path of paths) this.pendingRefreshPaths.add(path);
+    } else {
+      this.refreshEveryPath = true;
+    }
     if (this.metadataRefreshTimer !== null) {
       window.clearTimeout(this.metadataRefreshTimer);
     }
     this.metadataRefreshTimer = window.setTimeout(() => {
       this.metadataRefreshTimer = null;
-      this.refreshAllViews();
+      this.getMetadataProvider().bumpVersion();
+      this.refreshAllViews(this.refreshEveryPath ? undefined : this.pendingRefreshPaths);
+      this.refreshEveryPath = false;
+      this.pendingRefreshPaths.clear();
     }, 120);
+  }
+
+  private readonly historyViews = new Map<MindMapView, TFile>();
+
+  trackHistoryView(view: MindMapView, file: TFile | null): void {
+    const previous = this.historyViews.get(view);
+    const coordinator = file ? this.getFileCoordinator() : this.fileCoordinator;
+    if (!coordinator) return;
+    if (previous) coordinator.touchFile(previous.path);
+    if (file) {
+      this.historyViews.set(view, file);
+      coordinator.touchFile(file.path);
+    } else {
+      this.historyViews.delete(view);
+    }
+    const opened = new Set(this.openMapPaths());
+    coordinator.setPinnedFiles(opened);
+    if (previous && !opened.has(previous.path)) this.metadataProvider?.forgetBacklinks(previous.path);
   }
 
   getFileCoordinator(): FileCoordinator {
@@ -221,7 +255,6 @@ export default class ThoughtForgePlugin extends Plugin {
     this.registerEvent(
       this.app.vault.on('create', (abstractFile) => {
         if (abstractFile instanceof TFile && isSafeVaultImagePath(abstractFile.path)) {
-          this.getMetadataProvider().bumpVersion();
           this.scheduleMetadataRefresh();
         }
       }),
@@ -234,7 +267,6 @@ export default class ThoughtForgePlugin extends Plugin {
         }
         if (abstractFile.extension.toLowerCase() !== 'md') {
           if (isSafeVaultImagePath(abstractFile.path)) {
-            this.getMetadataProvider().bumpVersion();
             this.scheduleMetadataRefresh();
           }
           return;
@@ -253,8 +285,12 @@ export default class ThoughtForgePlugin extends Plugin {
         if (!(abstractFile instanceof TFile)) {
           return;
         }
-        this.getMetadataProvider().renamePath(oldPath, abstractFile.path);
-        this.scheduleMetadataRefresh();
+        const provider = this.getMetadataProvider();
+        const opened = this.openMapPaths();
+        const affected = [...provider.affectedPaths(oldPath, opened), ...provider.affectedPaths(abstractFile.path, opened)];
+        provider.renamePath(oldPath, abstractFile.path);
+        const imageChanged = isSafeVaultImagePath(oldPath) || isSafeVaultImagePath(abstractFile.path);
+        this.scheduleMetadataRefresh(imageChanged ? undefined : affected);
         if (abstractFile.extension.toLowerCase() !== 'md') {
           return;
         }
@@ -274,8 +310,10 @@ export default class ThoughtForgePlugin extends Plugin {
     this.registerEvent(
       this.app.vault.on('delete', (abstractFile) => {
         if (abstractFile instanceof TFile) {
-          this.getMetadataProvider().removePath(abstractFile.path);
-          this.scheduleMetadataRefresh();
+          const provider = this.getMetadataProvider();
+          const affected = provider.affectedPaths(abstractFile.path, this.openMapPaths());
+          provider.removePath(abstractFile.path);
+          this.scheduleMetadataRefresh(isSafeVaultImagePath(abstractFile.path) ? undefined : affected);
           if (abstractFile.extension.toLowerCase() === 'md') {
             this.fileCoordinator?.clearHistory(abstractFile.path);
             for (const leaf of this.app.workspace.getLeavesOfType(MINDMAP_VIEW_TYPE)) {
@@ -288,19 +326,28 @@ export default class ThoughtForgePlugin extends Plugin {
       }),
     );
 
-    this.registerEvent(
-      this.app.metadataCache.on('changed', (file) => {
-        this.getMetadataProvider().markFileFresh(file.path);
+    const provider = this.getMetadataProvider();
+    let awaitingColdStart = !this.app.workspace.layoutReady;
+    const refreshSource = (file: TFile): void => {
+      provider.markFileFresh(file.path);
+      this.scheduleMetadataRefresh(provider.affectedPaths(file.path, this.openMapPaths()));
+    };
+    this.registerEvent(this.app.metadataCache.on('changed', refreshSource));
+    this.registerEvent(this.app.metadataCache.on('resolve', file => {
+      refreshSource(file);
+      provider.pruneResolvedSource(file.path);
+    }));
+    this.registerEvent(this.app.metadataCache.on('resolved', () => {
+      if (awaitingColdStart) {
+        awaitingColdStart = false;
+        provider.markAllFresh();
         this.scheduleMetadataRefresh();
-      }),
-    );
-
-    this.registerEvent(
-      this.app.metadataCache.on('resolved', () => {
-        this.getMetadataProvider().markAllFresh();
-        this.scheduleMetadataRefresh();
-      }),
-    );
+      } else {
+        const pending = this.openMapPaths().filter(path => provider.isUpdating(path));
+        provider.markAllFresh();
+        this.scheduleMetadataRefresh(pending);
+      }
+    }));
 
     this.registerEvent(
       this.app.workspace.on('css-change', () => {
@@ -314,6 +361,9 @@ export default class ThoughtForgePlugin extends Plugin {
       window.clearTimeout(this.metadataRefreshTimer);
       this.metadataRefreshTimer = null;
     }
+    this.historyViews.clear();
+    this.pendingRefreshPaths.clear();
+    this.refreshEveryPath = false;
     this.fileCoordinator = null;
     this.draftStore = null;
     this.metadataProvider = null;
@@ -381,9 +431,9 @@ export default class ThoughtForgePlugin extends Plugin {
     await this.openFileAsMindMap(file, { reveal: { line } });
   }
 
-  private refreshAllViews(): void {
+  private refreshAllViews(paths?: ReadonlySet<string>): void {
     for (const leaf of this.app.workspace.getLeavesOfType(MINDMAP_VIEW_TYPE)) {
-      if (leaf.view instanceof MindMapView) {
+      if (leaf.view instanceof MindMapView && (!paths || (leaf.view.file && paths.has(leaf.view.file.path)))) {
         leaf.view.refreshAppearance();
       }
     }

@@ -82,6 +82,36 @@ function guardFor(doc: MindMapDocument, node: TopicNode): PatchGuard {
 }
 
 describe('FileCoordinator', () => {
+  it.each([
+    { maxInactiveHistoryFiles: 1 },
+    { maxTotalInactiveHistoryChars: 8 },
+  ])('evicts whole inactive histories including redo and preserves pinned renames: %o', async options => {
+    const host = new InMemoryHost();
+    const coordinator = new FileCoordinator(host, options);
+    const paths = ['open.md', 'older.md', 'recent.md'];
+    coordinator.setPinnedFiles(new Set(paths));
+    const doc = parseOk('# A\n');
+    for (const path of paths) {
+      host.files.set(path, '# A\n');
+      const edit = await coordinator.dispatchForFile(path, 'Note', {
+        type: 'rename', guard: guardFor(doc, findNode(doc, 'A')), newTitle: 'B',
+      });
+      expect(edit.accepted).toBe(true);
+    }
+    expect((await coordinator.undoForFile('older.md', 'Note')).accepted).toBe(true);
+    coordinator.touchFile('recent.md');
+    coordinator.setPinnedFiles(new Set(['open.md']));
+    expect(coordinator.getHistoryStatus('older.md').canRedo).toBe(false);
+    expect(host.files.get('older.md')).toBe('# A\n');
+    expect(coordinator.getHistoryStatus('recent.md').canUndo).toBe(true);
+
+    host.files.set('renamed.md', host.files.get('open.md')!);
+    host.files.delete('open.md');
+    coordinator.renameHistoryPath('open.md', 'renamed.md');
+    expect((await coordinator.undoForFile('renamed.md', 'Note')).accepted).toBe(true);
+    expect(coordinator.getHistoryStatus('recent.md').canUndo).toBe(true);
+  });
+
   it('applies sequential rename, insertChild, and insertSibling edits through processFile', async () => {
     const host = new InMemoryHost();
     const path = 'notes/demo.md';
