@@ -137,10 +137,10 @@ export function computeDepthCollapsedIds(
  * Evaluates effective visibility, collapse state, and dimming for Focus + Quick Filter
  * + Markdown-derived Structured Filters.
  */
-export function computeVisibilityAndEmphasis(
+export function computeVisibleTreeState(
   doc: MindMapDocument,
-  options: VisibilityOptions,
-): VisibilityResult {
+  options: Omit<VisibilityOptions, "focusMode" | "selectedId">,
+) {
   const trimmedQuery = options.filterQuery.trim().toLowerCase();
   const textFilterActive = trimmedQuery.length > 0;
   const structuredActive = hasActiveStructuredFilter(options.structuredFilter);
@@ -202,20 +202,33 @@ export function computeVisibilityAndEmphasis(
 
   traverse(doc.rootId);
 
+  return { visibleNodeIds, matchedNodeIds, effectiveCollapsedIds, filterActive, filterAncestors };
+}
+
+const EMPTY_READONLY_SET: ReadonlySet<string> = new Set();
+
+export function computeFocusDimming(
+  doc: MindMapDocument,
+  state: ReturnType<typeof computeVisibleTreeState>,
+  focusMode: FocusMode,
+  selectedId: string | null,
+): ReadonlySet<string> {
+  const { visibleNodeIds, matchedNodeIds, filterAncestors, filterActive } = state;
   let focusAnchorId: string | null = null;
-  if (options.focusMode.kind === 'fixed') {
-    focusAnchorId = doc.nodes.has(options.focusMode.anchorId)
-      ? options.focusMode.anchorId
+  if (focusMode.kind === 'fixed') {
+    focusAnchorId = doc.nodes.has(focusMode.anchorId)
+      ? focusMode.anchorId
       : null;
-  } else if (options.focusMode.kind === 'follow') {
+  } else if (focusMode.kind === 'follow') {
     focusAnchorId =
-      options.selectedId !== null && doc.nodes.has(options.selectedId)
-        ? options.selectedId
+      selectedId !== null && doc.nodes.has(selectedId)
+        ? selectedId
         : null;
   }
 
   const focusHighlighted = new Set<string>();
   const focusActive = focusAnchorId !== null && focusAnchorId !== doc.rootId;
+  if (!focusActive && !filterActive) return EMPTY_READONLY_SET;
   if (focusActive && focusAnchorId !== null) {
     collectSubtreeIds(doc, focusAnchorId, focusHighlighted);
   }
@@ -230,11 +243,13 @@ export function computeVisibilityAndEmphasis(
     }
   }
 
-  return {
-    visibleNodeIds,
-    dimmedNodeIds,
-    matchedNodeIds,
-    effectiveCollapsedIds,
-    filterActive,
-  };
+  return dimmedNodeIds;
+}
+
+export function computeVisibilityAndEmphasis(
+  doc: MindMapDocument,
+  options: VisibilityOptions,
+): VisibilityResult {
+  const state = computeVisibleTreeState(doc, options);
+  return { ...state, dimmedNodeIds: computeFocusDimming(doc, state, options.focusMode, options.selectedId) };
 }

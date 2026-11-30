@@ -415,7 +415,15 @@ export class MindMapView extends FileView {
     }
   }
 
+  private layoutComputeCount = 0;
+  private readonly recordLayoutCompute = (): void => { this.layoutComputeCount += 1; };
+
+  getLayoutComputeCount(): number {
+    return this.layoutComputeCount;
+  }
+
   async onLoadFile(file: TFile): Promise<void> {
+    this.plugin.trackHistoryView(this, file);
     if (!this.suppressNextLoadHistoryRecord) {
       this.navHistory.recordVisit({ filePath: file.path });
     }
@@ -564,6 +572,7 @@ export class MindMapView extends FileView {
   }
 
   async onUnloadFile(file: TFile): Promise<void> {
+    this.plugin.trackHistoryView(this, null);
     this.loadSequence += 1;
     this.parseResult = null;
     this.lastCommandFocus = null;
@@ -577,6 +586,7 @@ export class MindMapView extends FileView {
   }
 
   async onClose(): Promise<void> {
+    this.plugin.trackHistoryView(this, null);
     this.loadSequence += 1;
     this.parseResult = null;
     this.lastCommandFocus = null;
@@ -671,6 +681,7 @@ export class MindMapView extends FileView {
 
     this.reactRoot.render(
       createElement(MindMapApp, {
+        onLayoutCompute: this.recordLayoutCompute,
         filePath: activePath,
         parseResult: this.parseResult,
         preferredSelection: this.lastCommandFocus,

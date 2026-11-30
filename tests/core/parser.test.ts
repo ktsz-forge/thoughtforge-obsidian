@@ -1,7 +1,24 @@
 import { describe, expect, it } from 'vitest';
+import { utf8ByteLength, hashText } from '../../src/core/hash';
 import { parseMarkdownToMap } from '../../src/core/parser';
 
 describe('parseMarkdownToMap', () => {
+  it('preserves UTF-8 byte limits and normalized subtree hashes', () => {
+    for (const text of ['', 'a'.repeat(2 * 1024 * 1024), '🌿日本語', '\ud800', '\udfff', '\ud800a']) {
+      expect(utf8ByteLength(text)).toBe(new TextEncoder().encode(text).length);
+    }
+    for (const raw of ['', '# A\r\n- B\r\n', '# A\n- B', '- 🌿\n  - C\n']) {
+      const result = parseMarkdownToMap(raw, 'Note');
+      expect(result.status).toBe('ok');
+      if (result.status !== 'ok') continue;
+      const lines = raw.replace(/\r\n/g, '\n').split('\n');
+      for (const node of result.document.nodes.values()) {
+        const { startLine, endLine } = node.subtreeRange;
+        expect(node.ownRangeHash).toBe(hashText(lines.slice(startLine, endLine).join('\n')));
+      }
+    }
+  });
+
   it('parses headings, nested lists, topic notes, and preserves all unmapped blocks', () => {
     const md = [
       '---',

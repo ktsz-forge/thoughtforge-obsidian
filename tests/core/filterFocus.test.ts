@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { parseMarkdownToMap } from '../../src/core/parser';
 import {
   computeDepthCollapsedIds,
+  computeVisibleTreeState,
+  computeFocusDimming,
   computeVisibilityAndEmphasis,
 } from '../../src/core/view/filterFocus';
 
@@ -14,6 +16,26 @@ describe('filterFocus', () => {
     '## B',
     '- B1',
   ].join('\n');
+
+  it('shares the empty dimming set and honors the fixed or following focus anchor', () => {
+    const parsed = parseMarkdownToMap(sampleMd, 'Sample');
+    if (parsed.status !== 'ok') throw new Error(parsed.detail);
+    const doc = parsed.document;
+    const [a, b] = doc.nodes.get(doc.rootId)!.childIds;
+    if (!a || !b) throw new Error('Missing branches');
+    const tree = computeVisibleTreeState(doc, {
+      baseCollapsedIds: new Set(), filterQuery: '', userOpenedDuringFilterIds: new Set(),
+    });
+    const empty = computeFocusDimming(doc, tree, { kind: 'off' }, a);
+    expect(empty.size).toBe(0);
+    expect(computeFocusDimming(doc, tree, { kind: 'off' }, b)).toBe(empty);
+    const fixed = computeFocusDimming(doc, tree, { kind: 'fixed', anchorId: a }, b);
+    expect(fixed.has(a)).toBe(false);
+    expect(fixed.has(b)).toBe(true);
+    const follow = computeFocusDimming(doc, tree, { kind: 'follow' }, b);
+    expect(follow.has(a)).toBe(true);
+    expect(follow.has(b)).toBe(false);
+  });
 
   it('temporarily expands Quick Filter matches and restores base collapse state on clear', () => {
     const parsed = parseMarkdownToMap(sampleMd, 'Sample');
