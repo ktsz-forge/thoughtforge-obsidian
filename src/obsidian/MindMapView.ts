@@ -4,6 +4,7 @@ import {
   Notice,
   Scope,
   TFile,
+  type ViewStateResult,
   type WorkspaceLeaf,
 } from 'obsidian';
 import { createElement } from 'react';
@@ -422,6 +423,20 @@ export class MindMapView extends FileView {
     return this.layoutComputeCount;
   }
 
+  private fileStateChanges = 0;
+
+  override async setState(state: unknown, result: ViewStateResult): Promise<void> {
+    this.fileStateChanges += 1;
+    try {
+      await super.setState(state, result);
+    } finally {
+      this.fileStateChanges -= 1;
+      if (this.fileStateChanges === 0 && this.file === null) {
+        this.plugin.trackHistoryView(this, null);
+      }
+    }
+  }
+
   async onLoadFile(file: TFile): Promise<void> {
     this.plugin.trackHistoryView(this, file);
     if (!this.suppressNextLoadHistoryRecord) {
@@ -572,7 +587,8 @@ export class MindMapView extends FileView {
   }
 
   async onUnloadFile(file: TFile): Promise<void> {
-    this.plugin.trackHistoryView(this, null);
+    // During setState, onLoadFile replaces the old pin before trimming history.
+    if (this.fileStateChanges === 0) this.plugin.trackHistoryView(this, null);
     this.loadSequence += 1;
     this.parseResult = null;
     this.lastCommandFocus = null;
