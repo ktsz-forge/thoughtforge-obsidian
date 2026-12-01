@@ -9,6 +9,7 @@ import {
 import type { DraftEntry, MindMapDocument, TopicLink, TopicNode } from '../core/model';
 import { extractTopicTags } from '../core/view/topicPresentation';
 import type { Messages } from '../i18n';
+import type { DraftRescueEntry, RescueToken } from '../sync/DraftStore';
 import type { BacklinkItem, CommandDispatchOutcome } from '../sync/ports';
 import { createNoteEditingSession, type NoteEditingSession } from './editSession';
 import { ImeGuard, type GuardableKeyEvent } from './imeGuard';
@@ -23,6 +24,7 @@ export interface PopoverImageItem {
 export interface NoteCommitOutcome extends CommandDispatchOutcome {
   readonly rescuedDraftId?: string;
   readonly rescuedDraftRevision?: number;
+  readonly rescueToken?: RescueToken;
 }
 
 export interface NodePopoverProps {
@@ -37,6 +39,9 @@ export interface NodePopoverProps {
   readonly onConsumeNoteEditRequest?: () => void;
   readonly nodeDrafts: readonly DraftEntry[];
   readonly ambiguousDrafts?: readonly DraftEntry[];
+  readonly nodeRescues?: readonly DraftRescueEntry[];
+  readonly ambiguousRescues?: readonly DraftRescueEntry[];
+  readonly isCurrentRescue?: (token: RescueToken) => boolean;
   readonly unpersistedDraftIds?: ReadonlySet<string>;
   readonly draftRevisions?: ReadonlyMap<string, number>;
   readonly noteCommitTriggerRef?: MutableRefObject<((event: GuardableKeyEvent) => boolean) | null>;
@@ -53,6 +58,7 @@ export interface NodePopoverProps {
     draftRevision?: number,
   ) => void;
   readonly onDeleteDraft?: (draftId: string, expectedRevision?: number) => void;
+  readonly onRestoreTitleRescue?: (nodeId: string, text: string, token: RescueToken) => void;
   readonly onCopyDraftText?: (draftText: string) => void;
   readonly activeTagFilter?: string;
   readonly onToggleTagFilter?: (tag: string) => void;
@@ -77,6 +83,9 @@ export function NodePopover({
   onConsumeNoteEditRequest,
   nodeDrafts,
   ambiguousDrafts = [],
+  nodeRescues = [],
+  ambiguousRescues = [],
+  isCurrentRescue,
   unpersistedDraftIds,
   draftRevisions,
   noteCommitTriggerRef,
@@ -84,6 +93,7 @@ export function NodePopover({
   onCommitNote,
   onRescueNoteDraft,
   onRestoreTitleDraft,
+  onRestoreTitleRescue,
   onDeleteDraft,
   onCopyDraftText,
   activeTagFilter,
@@ -112,14 +122,13 @@ export function NodePopover({
   noteSessionRef.current = noteSession;
   const draftTextRef = useRef(draftText);
   draftTextRef.current = draftText;
-  const isSavingRef = useRef(isSaving);
-  isSavingRef.current = isSaving;
+  const savingSessionRef = useRef<NoteEditingSession | null>(null);
   const onRescueNoteDraftRef = useRef(onRescueNoteDraft);
   onRescueNoteDraftRef.current = onRescueNoteDraft;
   const lastStartTokenRef = useRef(0);
 
   const cancelNoteEditExplicitly = useCallback(() => {
-    if (isSavingRef.current) return;
+    if (savingSessionRef.current) return;
     noteSessionRef.current = null;
     setNoteSession(null);
   }, []);
@@ -131,14 +140,14 @@ export function NodePopover({
       const pendingSession = noteSessionRef.current;
       const pendingText = draftTextRef.current;
       if (
-        !isSavingRef.current &&
+        !savingSessionRef.current &&
         pendingSession !== null &&
-        pendingText.trim().length > 0 &&
-        pendingText !== pendingSession.initialNoteText
+        pendingText !== (pendingSession.rescueOriginalText ?? pendingSession.initialNoteText)
       ) {
         onRescueNoteDraftRef.current?.(pendingSession, pendingText);
       }
       noteSessionRef.current = null;
+      savingSessionRef.current = null;
     };
   }, [filePath, node.id]);
 
@@ -157,8 +166,13 @@ export function NodePopover({
   }, [node.noteText, noteSession]);
 
   const beginNoteEdit = useCallback(
-    (prefill?: string, restoredDraftId?: string, restoredDraftRevision?: number) => {
-      if (!editable || isSavingRef.current) return;
+    (
+      prefill?: string,
+      restoredDraftId?: string,
+      restoredDraftRevision?: number,
+      rescueToken?: RescueToken,
+    ) => {
+      if (!editable || savingSessionRef.current) return;
       const snapshotRev = onGetDraftSnapshotRevision?.();
       const session = createNoteEditingSession(
         filePath,
@@ -167,9 +181,14 @@ export function NodePopover({
         restoredDraftId,
         restoredDraftRevision,
         restoredDraftRevision ?? snapshotRev,
+        rescueToken,
+        rescueToken ? prefill : undefined,
       );
+      noteSessionRef.current = session;
+      const value = prefill ?? node.noteText ?? '';
+      draftTextRef.current = value;
       setNoteSession(session);
-      setDraftText(prefill !== undefined ? prefill : (node.noteText ?? ''));
+      setDraftText(value);
     },
     [editable, filePath, doc, node, onGetDraftSnapshotRevision],
   );
@@ -219,24 +238,35 @@ export function NodePopover({
 
   const commitNoteNow = useCallback(async (): Promise<void> => {
     const activeSession = noteSessionRef.current;
-    if (!activeSession || !onCommitNote || isSavingRef.current) return;
-    isSavingRef.current = true;
+    if (!activeSession || !onCommitNote || savingSessionRef.current) return;
+    savingSessionRef.current = activeSession;
     setIsSaving(true);
     try {
-      const outcome = await onCommitNote(activeSession, draftTextRef.current);
+      const submittedText = draftTextRef.current;
+      const outcome = await onCommitNote(activeSession, submittedText);
+      if (noteSessionRef.current !== activeSession) return;
       if (outcome.accepted || outcome.rejectCode === 'boundary-no-op') {
         noteSessionRef.current = null;
         setNoteSession(null);
       } else if (
         outcome.rescuedDraftId !== undefined &&
-        outcome.rescuedDraftRevision !== undefined &&
-        noteSessionRef.current === activeSession
+        outcome.rescuedDraftRevision !== undefined
       ) {
         const updatedSession: NoteEditingSession = {
           ...activeSession,
+          rescueToken: outcome.rescueToken,
+          rescueOriginalText: outcome.rescueToken ? submittedText : undefined,
           restoredDraftId: outcome.rescuedDraftId,
           restoredDraftRevision: outcome.rescuedDraftRevision,
           draftSnapshotRevision: outcome.rescuedDraftRevision,
+        };
+        noteSessionRef.current = updatedSession;
+        setNoteSession(updatedSession);
+      } else if (outcome.rescueToken) {
+        const updatedSession = {
+          ...activeSession,
+          rescueToken: outcome.rescueToken,
+          rescueOriginalText: submittedText,
         };
         noteSessionRef.current = updatedSession;
         setNoteSession(updatedSession);
@@ -244,8 +274,10 @@ export function NodePopover({
       // On failure (dirty editor, stale target, block syntax, etc.) keep textarea open with
       // the user's text intact while App/DraftStore persists the field:'note' draft.
     } finally {
-      isSavingRef.current = false;
-      setIsSaving(false);
+      if (savingSessionRef.current === activeSession) {
+        savingSessionRef.current = null;
+        setIsSaving(false);
+      }
     }
   }, [onCommitNote]);
 
@@ -332,6 +364,117 @@ export function NodePopover({
     }
   };
 
+  function renderDraftBanner(
+    drafts: readonly DraftEntry[],
+    rescues: readonly DraftRescueEntry[],
+    ambiguous: boolean,
+  ) {
+    if (drafts.length === 0 && rescues.length === 0) return null;
+    const labels = messages.popover;
+    const heading = ambiguous ? labels.draftAmbiguousTitle : labels.draftBannerTitle;
+    return (
+      <div
+        className={ambiguous ? 'ito-draft-banner ito-draft-banner-ambiguous' : 'ito-draft-banner'}
+        role="region"
+        aria-label={heading}
+      >
+        <div className="ito-draft-banner-title">{heading}</div>
+        {ambiguous && <p className="ito-draft-banner-hint">{labels.draftAmbiguousHint}</p>}
+        {[...drafts, ...rescues].map((row) => {
+          const draft = 'input' in row ? row.input : row;
+          const storedId = 'draftId' in row ? row.draftId : undefined;
+          const storedRevision = storedId ? draftRevisions?.get(storedId) : undefined;
+          const token = 'rescueId' in row
+            ? { rescueId: row.rescueId, revision: row.revision }
+            : undefined;
+          const canRestore =
+            editable && (draft.field === 'note' || (token ? onRestoreTitleRescue : onRestoreTitleDraft));
+
+          function restore() {
+            if (savingSessionRef.current) return;
+            if (token && isCurrentRescue && !isCurrentRescue(token)) return;
+            if (draft.field === 'note') {
+              beginNoteEdit(draft.text, storedId, storedRevision, token);
+            } else if (token) {
+              onRestoreTitleRescue?.(node.id, draft.text, token);
+            } else if (storedId) {
+              onRestoreTitleDraft?.(node.id, draft.text, storedId, storedRevision);
+            }
+          }
+
+          const context = [];
+          if (ambiguous) {
+            if (draft.targetTitleRaw) {
+              context.push(`${labels.draftSavedContextTopic}: ${draft.targetTitleRaw}`);
+            }
+            if (draft.targetHeaderLine !== undefined) {
+              context.push(`${labels.draftSavedContextLine} ${draft.targetHeaderLine + 1}`);
+            }
+            if (draft.targetAncestorPath?.length) {
+              context.push(`${labels.draftSavedContextParent}: ${draft.targetAncestorPath.join(' / ')}`);
+            }
+          }
+          return (
+            <div
+              key={token ? token.rescueId : storedId}
+              className={token ? 'ito-draft-item ito-draft-rescue' : 'ito-draft-item'}
+            >
+              <div className="ito-draft-item-meta">
+                <span className="ito-draft-field-badge">
+                  {draft.field === 'note' ? labels.draftFieldNote : labels.draftFieldTitle}
+                </span>
+                {'rescueId' in row && (
+                  <span className="ito-draft-unpersisted-badge">
+                    {row.reason === 'concurrent-edit'
+                      ? messages.allDrafts.concurrentRescue
+                      : messages.allDrafts.rescue}
+                  </span>
+                )}
+                {storedId && unpersistedDraftIds?.has(storedId) && (
+                  <span className="ito-draft-unpersisted-badge">{labels.draftUnpersistedBadge}</span>
+                )}
+                <span className="ito-draft-preview-text">{draft.text.slice(0, 80)}</span>
+              </div>
+              {context.length > 0 && (
+                <div className="ito-draft-context-meta">{context.join(' ・ ')}</div>
+              )}
+              <div className="ito-draft-item-actions">
+                {canRestore && (
+                  <button
+                    type="button"
+                    className="ito-btn ito-btn-primary ito-draft-restore-btn"
+                    disabled={isSaving}
+                    onClick={restore}
+                  >
+                    {ambiguous ? labels.draftRestoreHereButton : labels.draftRestoreButton}
+                  </button>
+                )}
+                {onCopyDraftText && (
+                  <button
+                    type="button"
+                    className="ito-btn ito-draft-copy-btn"
+                    onClick={() => onCopyDraftText(draft.text)}
+                  >
+                    {labels.draftCopyButton}
+                  </button>
+                )}
+                {storedId && onDeleteDraft && (
+                  <button
+                    type="button"
+                    className="ito-btn ito-draft-discard-btn"
+                    onClick={() => onDeleteDraft(storedId, storedRevision)}
+                  >
+                    {labels.draftDiscardButton}
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
   return (
     <aside
       ref={popoverRef}
@@ -356,180 +499,15 @@ export function NodePopover({
           aria-label={messages.popover.close}
           disabled={isSaving}
           onClick={() => {
-            if (!isSavingRef.current) onClose();
+            if (!savingSessionRef.current) onClose();
           }}
         >
           ×
         </button>
       </div>
 
-      {nodeDrafts.length > 0 && (
-        <div className="ito-draft-banner" role="region" aria-label={messages.popover.draftBannerTitle}>
-          <div className="ito-draft-banner-title">{messages.popover.draftBannerTitle}</div>
-          {nodeDrafts.map((draft) => (
-            <div key={draft.draftId} className="ito-draft-item">
-              <div className="ito-draft-item-meta">
-                <span className="ito-draft-field-badge">
-                  {draft.field === 'note'
-                    ? messages.popover.draftFieldNote
-                    : messages.popover.draftFieldTitle}
-                </span>
-                {unpersistedDraftIds?.has(draft.draftId) && (
-                  <span className="ito-draft-unpersisted-badge">
-                    {messages.popover.draftUnpersistedBadge}
-                  </span>
-                )}
-                <span className="ito-draft-preview-text">{draft.text.slice(0, 80)}</span>
-              </div>
-              <div className="ito-draft-item-actions">
-                {draft.field === 'note' && editable && (
-                  <button
-                    type="button"
-                    className="ito-btn ito-btn-primary ito-draft-restore-btn"
-                    onClick={() =>
-                      beginNoteEdit(draft.text, draft.draftId, draftRevisions?.get(draft.draftId))
-                    }
-                  >
-                    {messages.popover.draftRestoreButton}
-                  </button>
-                )}
-                {draft.field === 'title' && editable && onRestoreTitleDraft && (
-                  <button
-                    type="button"
-                    className="ito-btn ito-btn-primary ito-draft-restore-btn"
-                    onClick={() =>
-                      onRestoreTitleDraft(
-                        node.id,
-                        draft.text,
-                        draft.draftId,
-                        draftRevisions?.get(draft.draftId),
-                      )
-                    }
-                  >
-                    {messages.popover.draftRestoreButton}
-                  </button>
-                )}
-                {onCopyDraftText && (
-                  <button
-                    type="button"
-                    className="ito-btn ito-draft-copy-btn"
-                    onClick={() => onCopyDraftText(draft.text)}
-                  >
-                    {messages.popover.draftCopyButton}
-                  </button>
-                )}
-                {onDeleteDraft && (
-                  <button
-                    type="button"
-                    className="ito-btn ito-draft-discard-btn"
-                    onClick={() => onDeleteDraft(draft.draftId, draftRevisions?.get(draft.draftId))}
-                  >
-                    {messages.popover.draftDiscardButton}
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {ambiguousDrafts.length > 0 && (
-        <div
-          className="ito-draft-banner ito-draft-banner-ambiguous"
-          role="region"
-          aria-label={messages.popover.draftAmbiguousTitle}
-        >
-          <div className="ito-draft-banner-title">{messages.popover.draftAmbiguousTitle}</div>
-          <p className="ito-draft-banner-hint">{messages.popover.draftAmbiguousHint}</p>
-          {ambiguousDrafts.map((draft) => {
-            const contextParts: string[] = [];
-            if (draft.targetTitleRaw.length > 0) {
-              contextParts.push(
-                `${messages.popover.draftSavedContextTopic}: ${draft.targetTitleRaw}`,
-              );
-            }
-            if (draft.targetHeaderLine !== undefined) {
-              contextParts.push(
-                `${messages.popover.draftSavedContextLine} ${draft.targetHeaderLine + 1}`,
-              );
-            }
-            if (draft.targetAncestorPath !== undefined && draft.targetAncestorPath.length > 0) {
-              contextParts.push(
-                `${messages.popover.draftSavedContextParent}: ${draft.targetAncestorPath.join(' / ')}`,
-              );
-            }
-            return (
-              <div key={draft.draftId} className="ito-draft-item">
-                <div className="ito-draft-item-meta">
-                  <span className="ito-draft-field-badge">
-                    {draft.field === 'note'
-                      ? messages.popover.draftFieldNote
-                      : messages.popover.draftFieldTitle}
-                  </span>
-                  {unpersistedDraftIds?.has(draft.draftId) && (
-                    <span className="ito-draft-unpersisted-badge">
-                      {messages.popover.draftUnpersistedBadge}
-                    </span>
-                  )}
-                  <span className="ito-draft-preview-text">{draft.text.slice(0, 80)}</span>
-                </div>
-                {contextParts.length > 0 && (
-                  <div className="ito-draft-context-meta">{contextParts.join(' ・ ')}</div>
-                )}
-                <div className="ito-draft-item-actions">
-                  {draft.field === 'note' && editable && (
-                    <button
-                      type="button"
-                      className="ito-btn ito-btn-primary ito-draft-restore-btn"
-                      onClick={() =>
-                        beginNoteEdit(draft.text, draft.draftId, draftRevisions?.get(draft.draftId))
-                      }
-                    >
-                      {messages.popover.draftRestoreHereButton}
-                    </button>
-                  )}
-                  {draft.field === 'title' && editable && onRestoreTitleDraft && (
-                    <button
-                      type="button"
-                      className="ito-btn ito-btn-primary ito-draft-restore-btn"
-                      onClick={() =>
-                        onRestoreTitleDraft(
-                          node.id,
-                          draft.text,
-                          draft.draftId,
-                          draftRevisions?.get(draft.draftId),
-                        )
-                      }
-                    >
-                      {messages.popover.draftRestoreHereButton}
-                    </button>
-                  )}
-                  {onCopyDraftText && (
-                    <button
-                      type="button"
-                      className="ito-btn ito-draft-copy-btn"
-                      onClick={() => onCopyDraftText(draft.text)}
-                    >
-                      {messages.popover.draftCopyButton}
-                    </button>
-                  )}
-                  {onDeleteDraft && (
-                    <button
-                      type="button"
-                      className="ito-btn ito-draft-discard-btn"
-                      onClick={() =>
-                        onDeleteDraft(draft.draftId, draftRevisions?.get(draft.draftId))
-                      }
-                    >
-                      {messages.popover.draftDiscardButton}
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
+      {renderDraftBanner(nodeDrafts, nodeRescues, false)}
+      {renderDraftBanner(ambiguousDrafts, ambiguousRescues, true)}
 
       <div className="ito-popover-section">
         <div className="ito-popover-section-header">
@@ -555,7 +533,10 @@ export function NodePopover({
               readOnly={isSaving}
               placeholder={messages.popover.noteEditPlaceholder}
               aria-label={messages.popover.noteHeading}
-              onChange={(event) => setDraftText(event.target.value)}
+              onChange={(event) => {
+                draftTextRef.current = event.target.value;
+                setDraftText(event.target.value);
+              }}
               onCompositionStart={() => imeGuardRef.current.onCompositionStart()}
               onCompositionEnd={() => imeGuardRef.current.onCompositionEnd(Date.now())}
               onKeyDown={handleTextareaKeyDown}
@@ -607,7 +588,7 @@ export function NodePopover({
                   className="ito-link-button"
                   disabled={isSaving}
                   onClick={(event) => {
-                    if (!isSavingRef.current) onOpenLink(link, event.metaKey || event.ctrlKey);
+                    if (!savingSessionRef.current) onOpenLink(link, event.metaKey || event.ctrlKey);
                   }}
                 >
                   {link.label} ({link.target})
@@ -686,7 +667,7 @@ export function NodePopover({
                     disabled={isSaving}
                     title={item.sourcePath}
                     onClick={(event) => {
-                      if (!isSavingRef.current) {
+                      if (!savingSessionRef.current) {
                         const openInNewTab = event.metaKey || event.ctrlKey;
                         if (onOpenBacklink) {
                           onOpenBacklink(item.sourcePath, openInNewTab);

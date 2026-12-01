@@ -51,9 +51,12 @@ import {
 import type { Messages } from '../i18n';
 import {
   resolveDraftTarget,
+  type DeleteDraftResult,
+  type DraftRescueEntry,
   type DraftResolution,
+  type RescueToken,
   type SaveDraftInput,
-  type SaveDraftResult,
+  type SaveRescueEditResult,
 } from '../sync/DraftStore';
 import type {
   BacklinkItem,
@@ -129,18 +132,31 @@ export interface MindMapAppProps {
   readonly settings: PluginSettings;
   readonly messages: Messages;
   readonly drafts?: readonly DraftEntry[];
+  readonly fileRescues?: readonly DraftRescueEntry[];
+  readonly allDraftCount?: number;
+  readonly onOpenAllDrafts?: () => void;
   readonly unpersistedDraftIds?: ReadonlySet<string>;
   readonly draftRevisions?: ReadonlyMap<string, number>;
   readonly metadataProvider?: NodeMetadataProvider;
   readonly metadataVersion?: number;
-  readonly onSaveDraft?: (input: SaveDraftInput) => Promise<SaveDraftResult>;
+  readonly onSaveDraft?: (
+    input: SaveDraftInput,
+    snapshotRevision?: number,
+  ) => Promise<SaveRescueEditResult>;
+  readonly onSaveRescueEdit?: (
+    input: SaveDraftInput,
+    token: RescueToken,
+    originalText?: string,
+  ) => Promise<SaveRescueEditResult | null>;
+  readonly onIsCurrentRescue?: (token: RescueToken) => boolean;
+  readonly onResolveRescue?: (token: RescueToken) => Promise<DeleteDraftResult>;
   readonly onIsLatestDraftRevision?: (draftId: string, expectedRevision: number) => boolean;
   readonly onGetDraftRevision?: (draftId: string) => number | undefined;
   readonly onGetDraftSnapshotRevision?: () => number;
   readonly onDeleteDraft?: (
     draftId: string,
     expectedRevision?: number,
-  ) => Promise<boolean | void>;
+  ) => Promise<DeleteDraftResult>;
   readonly onDeleteMatchingDraft?: (
     filePath: string,
     field: 'title' | 'note',
@@ -151,7 +167,7 @@ export interface MindMapAppProps {
     baseContentHash?: string,
     targetHadIdenticalSibling?: boolean,
     maxRevision?: number,
-  ) => Promise<boolean | void>;
+  ) => Promise<DeleteDraftResult>;
   readonly onCopyBranchSubtree?: (node: TopicNode) => Promise<boolean>;
   readonly onReadBranchClipboard?: () => Promise<string | null>;
   readonly onOpenMarkdown: (line?: number) => void;
@@ -166,6 +182,24 @@ export interface MindMapAppProps {
   readonly onRedo?: () => Promise<CommandDispatchOutcome>;
   readonly onRegisterActionTriggers?: (triggers: MindMapActionTriggers | null) => void;
   readonly onNotify?: (message: string) => void;
+}
+
+function draftInputForSession(
+  session: EditingSession | NoteEditingSession,
+  text: string,
+): SaveDraftInput {
+  const isTitle = 'initialTitleRaw' in session;
+  return {
+    filePath: session.filePath,
+    field: isTitle ? 'title' : 'note',
+    targetTitleRaw: isTitle ? session.initialTitleRaw : session.targetTitleRaw,
+    targetHeaderLine: session.targetHeaderLine,
+    targetAncestorPath: session.targetAncestorPath,
+    targetHadIdenticalSibling: session.targetHadIdenticalSibling,
+    targetOwnRangeHash: session.guard.expectedOwnRangeHash,
+    baseContentHash: session.guard.expectedContentHash,
+    text,
+  };
 }
 
 function computeFitCamera(bounds: LayoutBounds, size: ViewportSize): CameraState {
@@ -205,11 +239,17 @@ export function MindMapApp({
   settings,
   messages,
   drafts = [],
+  fileRescues = [],
+  allDraftCount = drafts.length,
+  onOpenAllDrafts,
   unpersistedDraftIds,
   draftRevisions,
   metadataProvider,
   metadataVersion = 0,
   onSaveDraft,
+  onSaveRescueEdit,
+  onIsCurrentRescue,
+  onResolveRescue,
   onIsLatestDraftRevision,
   onGetDraftRevision,
   onGetDraftSnapshotRevision,
@@ -407,7 +447,6 @@ export function MindMapApp({
     hasInitialFitRef.current = false;
     prevDocStateRef.current = docRef.current ? { filePath, doc: docRef.current } : null;
     lastRemapIndexRef.current = null;
-    latestSubmitSeqByTargetRef.current.clear();
     setBaseCollapsedIds(new Set());
     setUserOpenedDuringFilterIds(new Set());
     setFocusMode({ kind: 'off' });
@@ -482,8 +521,11 @@ export function MindMapApp({
     for (const draft of drafts) {
       map.set(draft.draftId, resolveDraftTarget(doc, draft));
     }
+    for (const rescue of fileRescues) {
+      map.set(rescue.rescueId, resolveDraftTarget(doc, rescue.input));
+    }
     return map;
-  }, [doc, drafts]);
+  }, [doc, drafts, fileRescues]);
 
   const availableTags = useMemo(() => (doc ? collectDocumentTags(doc) : []), [doc]);
   const textStats = useMemo(
@@ -1011,75 +1053,113 @@ export function MindMapApp({
 
   const saveDraftAndNotify = useCallback(
     async (
-      input: SaveDraftInput,
-      options?: {
-        readonly customPersistedNotice?: string;
-        readonly reopenInlineText?: string;
-        readonly requireReloadedDocForReopen?: boolean;
-        readonly reopenSubmitSeq?: number;
-      },
-    ): Promise<SaveDraftResult | null> => {
-      if (!onSaveDraft) return null;
-      const result = await onSaveDraft(input);
-      // If a newer save/deletion already superseded this draft entry while persist() was in flight,
-      // never show a stale status notice and never reopen the superseded input into InlineEditor.
-      const isLatestRevision = onIsLatestDraftRevision
-        ? onIsLatestDraftRevision(result.entry.draftId, result.draftRevision)
-        : true;
-      if (!isLatestRevision) {
-        return result;
+      session: EditingSession | NoteEditingSession,
+      text: string,
+      reopen?: { readonly submitSeq: number; readonly requireReloadedDoc?: boolean },
+    ): Promise<SaveRescueEditResult | null> => {
+      const input = draftInputForSession(session, text);
+      const originalText =
+        'initialTitleRaw' in session ? session.draftPrefillValue : session.rescueOriginalText;
+      const result = session.rescueToken
+        ? await onSaveRescueEdit?.(input, session.rescueToken, originalText)
+        : await onSaveDraft?.(input, session.draftSnapshotRevision);
+      if (!result) {
+        if (result === null) onNotify?.(messages.allDrafts.superseded);
+        return null;
       }
 
-      if (result.persisted) {
-        onNotify?.(options?.customPersistedNotice ?? messages.edit.draftSavedNotice);
-        return result;
+      if ('rescue' in result) {
+        if (onIsCurrentRescue && !onIsCurrentRescue(result.rescue)) return null;
+        const failureMessage =
+          result.status === 'concurrent-edit' ? messages.allDrafts.superseded
+          : result.reason === 'text-too-long' ? messages.allDrafts.textTooLong
+          : messages.allDrafts.tooManyDrafts;
+        onNotify?.(failureMessage);
+      } else {
+        if (
+          onIsLatestDraftRevision &&
+          !onIsLatestDraftRevision(result.entry.draftId, result.draftRevision)
+        ) {
+          return null;
+        }
+        if (result.status === 'saved') {
+          onNotify?.(messages.edit.draftSavedNotice);
+          return result;
+        }
+        onNotify?.(messages.edit.draftPersistFailedNotice);
       }
 
-      // Disk persistence failed (e.g. data.json protected or write error):
-      // never claim the draft survives restart; warn clearly and reopen the inline editor ONLY
-      // when this failure is still the latest submission and structural identity uniquely proves
-      // the original topic in the current document.
-      onNotify?.(`${messages.edit.draftPersistFailedNotice}${input.text}`);
-      const reopenText = options?.reopenInlineText;
-      const isLatestSubmit =
-        options?.reopenSubmitSeq === undefined ||
-        options.reopenSubmitSeq === titleSubmitSeqRef.current;
+      // On a rejected title or split, reopen only the latest submission and only
+      // on the uniquely resolved source topic. All other cases remain recoverable
+      // through the global drafts list, including after the originating tab closes.
+      const currentDoc = docRef.current;
       if (
-        reopenText !== undefined &&
-        isLatestSubmit &&
+        reopen &&
+        reopen.submitSeq === titleSubmitSeqRef.current &&
         filePathRef.current === input.filePath &&
-        editingSessionRef.current === null
+        editingSessionRef.current === null &&
+        rootRef.current &&
+        currentDoc &&
+        currentDoc.readOnlyReasons.length === 0 &&
+        !(reopen.requireReloadedDoc && currentDoc.contentHash === input.baseContentHash)
       ) {
-        const currentDoc = docRef.current;
-        const staleNotYetReloaded =
-          options?.requireReloadedDocForReopen === true &&
-          currentDoc?.contentHash === input.baseContentHash;
-        if (currentDoc && !staleNotYetReloaded && currentDoc.readOnlyReasons.length === 0) {
-          const resolution = resolveDraftTarget(currentDoc, result.entry);
-          if (resolution.status === 'matched') {
-            const targetNode = currentDoc.nodes.get(resolution.nodeId);
-            if (targetNode) {
-              setPopoverOpen(false);
-              setStylesOpen(false);
-              selectNode(targetNode.id, currentDoc, input.filePath);
-              setEditingSession(
-                createEditingSession(
-                  input.filePath,
-                  currentDoc,
-                  targetNode,
-                  reopenText,
-                  result.entry.draftId,
-                  result.draftRevision,
-                  result.draftRevision,
-                ),
-              );
-            }
-          }
+        const resolution = resolveDraftTarget(currentDoc, input);
+        const target = resolution.status === 'matched' && currentDoc.nodes.get(resolution.nodeId);
+        if (target) {
+          const inMemory = 'rescue' in result;
+          setPopoverOpen(false);
+          setStylesOpen(false);
+          selectNode(target.id, currentDoc, input.filePath);
+          setEditingSession(
+            createEditingSession(
+              input.filePath,
+              currentDoc,
+              target,
+              text,
+              inMemory ? session.restoredDraftId : result.entry.draftId,
+              inMemory ? session.restoredDraftRevision : result.draftRevision,
+              inMemory ? session.draftSnapshotRevision : result.draftRevision,
+              inMemory ? result.rescue : undefined,
+            ),
+          );
         }
       }
       return result;
     },
-    [onSaveDraft, onIsLatestDraftRevision, onNotify, messages, selectNode],
+    [onSaveDraft, onSaveRescueEdit, onIsCurrentRescue, onIsLatestDraftRevision, onNotify, messages, selectNode],
+  );
+
+  const handleDeleteResult = useCallback(
+    (result: DeleteDraftResult | undefined): void => {
+      if (result?.status === 'persist-failed') onNotify?.(messages.allDrafts.deleteFailed);
+    },
+    [onNotify, messages],
+  );
+
+  const clearDraftsAfterCommit = useCallback(
+    (session: EditingSession | NoteEditingSession): void => {
+      if (session.rescueToken) {
+        // An independently opened rescue never owns all drafts at this target.
+        // Its token identifies both the memory entry and any retried normal entry.
+        void onResolveRescue?.(session.rescueToken).then(handleDeleteResult);
+      } else {
+        void onDeleteMatchingDraft?.(
+          session.filePath,
+          'initialTitleRaw' in session ? 'title' : 'note',
+          'initialTitleRaw' in session ? session.initialTitleRaw : session.targetTitleRaw,
+          session.targetHeaderLine,
+          session.targetAncestorPath,
+          session.guard.expectedOwnRangeHash,
+          session.guard.expectedContentHash,
+          session.targetHadIdenticalSibling,
+          session.restoredDraftRevision ?? session.draftSnapshotRevision,
+        ).then(handleDeleteResult);
+      }
+      if (session.restoredDraftId !== undefined) {
+        void onDeleteDraft?.(session.restoredDraftId, session.restoredDraftRevision).then(handleDeleteResult);
+      }
+    },
+    [onDeleteDraft, onDeleteMatchingDraft, onResolveRescue, handleDeleteResult],
   );
 
   const handleCopyDraftText = useCallback(
@@ -1127,294 +1207,119 @@ export function MindMapApp({
   );
 
   const handleDiscardEdit = useCallback(
-    (unsavedValue: string) => {
-      const lastSession = editingSessionRef.current;
-      if (lastSession && onSaveDraft && unsavedValue.trim().length > 0) {
-        void saveDraftAndNotify(
-          {
-            filePath: lastSession.filePath,
-            field: 'title',
-            targetTitleRaw: lastSession.initialTitleRaw,
-            targetHeaderLine: lastSession.targetHeaderLine,
-            targetOwnRangeHash: lastSession.guard.expectedOwnRangeHash,
-            targetAncestorPath: lastSession.targetAncestorPath,
-            targetHadIdenticalSibling: lastSession.targetHadIdenticalSibling,
-            baseContentHash: lastSession.guard.expectedContentHash,
-            text: unsavedValue,
-          },
-          { customPersistedNotice: `${messages.edit.unsavedInputDiscarded}${unsavedValue}` },
-        );
-        return;
-      }
-      onNotify?.(`${messages.edit.unsavedInputDiscarded}${unsavedValue}`);
+    (session: EditingSession, unsavedValue: string) => {
+      void saveDraftAndNotify(session, unsavedValue);
     },
-    [messages, onNotify, onSaveDraft, saveDraftAndNotify],
+    [saveDraftAndNotify],
   );
 
-  const handleCommitEdit = useCallback(
-    (session: EditingSession, nextTitle: string) => {
-      const {
-        filePath: sessionFilePath,
-        initialTitleRaw,
-        targetHeaderLine,
-        targetAncestorPath,
-        targetHadIdenticalSibling,
-        restoredDraftId,
-        restoredDraftRevision,
-        draftSnapshotRevision,
-        guard,
-      } = session;
+  const submitTitleCommand = useCallback(
+    (session: EditingSession, text: string, command: SemanticCommand | null) => {
+      editingSessionRef.current = null;
       setEditingSession(null);
       rootRef.current?.focus();
       if (!onDispatchCommand) return;
-      const command = buildCommitRenameCommand(session, filePathRef.current, nextTitle);
-      if (command === null) {
+      if (!command && (text.trim().length === 0 || text.trim() === session.initialTitleRaw)) {
         return;
       }
+
       const submitSeq = ++titleSubmitSeqRef.current;
       const targetKey = JSON.stringify([
-        sessionFilePath,
-        initialTitleRaw,
-        targetHeaderLine,
-        targetAncestorPath,
-        guard.expectedOwnRangeHash,
+        session.filePath,
+        session.initialTitleRaw,
+        session.targetHeaderLine,
+        session.targetAncestorPath,
+        session.guard.expectedOwnRangeHash,
       ]);
       latestSubmitSeqByTargetRef.current.set(targetKey, submitSeq);
-
-      if (!isEditingSessionValid(session, filePathRef.current, docRef.current)) {
-        if (onSaveDraft) {
-          void saveDraftAndNotify(
-            {
-              filePath: sessionFilePath,
-              field: 'title',
-              targetTitleRaw: initialTitleRaw,
-              targetHeaderLine,
-              targetOwnRangeHash: guard.expectedOwnRangeHash,
-              targetAncestorPath,
-              targetHadIdenticalSibling,
-              baseContentHash: guard.expectedContentHash,
-              text: nextTitle,
-            },
-            { customPersistedNotice: `${messages.edit.unsavedInputDiscarded}${nextTitle}` },
-          );
-        } else {
-          onNotify?.(`${messages.edit.unsavedInputDiscarded}${nextTitle}`);
-        }
-        return;
-      }
-      void dispatchAndFocus(command, false).then((outcome) => {
-        if (outcome.accepted) {
-          const maxDeleteRev = restoredDraftRevision ?? draftSnapshotRevision;
-          void onDeleteMatchingDraft?.(
-            sessionFilePath,
-            'title',
-            initialTitleRaw,
-            targetHeaderLine,
-            targetAncestorPath,
-            guard.expectedOwnRangeHash,
-            guard.expectedContentHash,
-            targetHadIdenticalSibling,
-            maxDeleteRev,
-          );
-          if (restoredDraftId !== undefined) {
-            void onDeleteDraft?.(restoredDraftId, restoredDraftRevision);
-          }
-        } else if (outcome.rejectCode !== 'boundary-no-op' && onSaveDraft) {
-          if (latestSubmitSeqByTargetRef.current.get(targetKey) !== submitSeq) {
+      const submit = async (): Promise<void> => {
+        try {
+          if (!command || !isEditingSessionValid(session, filePathRef.current, docRef.current)) {
+            await saveDraftAndNotify(session, text, { submitSeq });
             return;
           }
-          void saveDraftAndNotify(
-            {
-              filePath: sessionFilePath,
-              field: 'title',
-              targetTitleRaw: initialTitleRaw,
-              targetHeaderLine,
-              targetOwnRangeHash: guard.expectedOwnRangeHash,
-              targetAncestorPath,
-              targetHadIdenticalSibling,
-              baseContentHash: guard.expectedContentHash,
-              text: nextTitle,
-            },
-            {
-              reopenInlineText: nextTitle,
-              requireReloadedDocForReopen: outcome.rejectCode === 'stale-target',
-              reopenSubmitSeq: submitSeq,
-            },
-          );
+          const outcome = await dispatchAndFocus(command, false);
+          if (outcome.accepted) {
+            clearDraftsAfterCommit(session);
+          } else if (
+            outcome.rejectCode !== 'boundary-no-op' &&
+            latestSubmitSeqByTargetRef.current.get(targetKey) === submitSeq
+          ) {
+            await saveDraftAndNotify(session, text, {
+              submitSeq,
+              requireReloadedDoc: outcome.rejectCode === 'stale-target',
+            });
+          }
+        } finally {
+          if (latestSubmitSeqByTargetRef.current.get(targetKey) === submitSeq) {
+            latestSubmitSeqByTargetRef.current.delete(targetKey);
+          }
         }
-      });
+      };
+      void submit();
     },
-    [
-      onDispatchCommand,
-      dispatchAndFocus,
-      onSaveDraft,
-      saveDraftAndNotify,
-      onDeleteMatchingDraft,
-      onDeleteDraft,
-      onNotify,
-      messages,
-    ],
+    [onDispatchCommand, dispatchAndFocus, clearDraftsAfterCommit, saveDraftAndNotify],
+  );
+
+  const handleCommitEdit = useCallback(
+    (session: EditingSession, text: string) => {
+      submitTitleCommand(session, text, buildCommitRenameCommand(session, filePathRef.current, text));
+    },
+    [submitTitleCommand],
   );
 
   const handleCommitNote = useCallback(
-    async (
-      session: NoteEditingSession,
-      nextNoteBody: string,
-    ): Promise<NoteCommitOutcome> => {
-      const {
-        filePath: sessionFilePath,
-        targetTitleRaw,
-        targetHeaderLine,
-        targetAncestorPath,
-        targetHadIdenticalSibling,
-        restoredDraftId,
-        restoredDraftRevision,
-        draftSnapshotRevision,
-        guard,
-      } = session;
-      if (!onDispatchCommand) {
-        return { accepted: false, rejectCode: 'unsupported-command' };
-      }
+    async (session: NoteEditingSession, nextNoteBody: string): Promise<NoteCommitOutcome> => {
+      if (!onDispatchCommand) return { accepted: false, rejectCode: 'unsupported-command' };
       const command = buildUpdateNoteCommand(session, filePathRef.current, nextNoteBody);
-      if (command === null || !isNoteEditingSessionValid(session, filePathRef.current, docRef.current)) {
-        if (onSaveDraft) {
-          const saved = await saveDraftAndNotify({
-            filePath: sessionFilePath,
-            field: 'note',
-            targetTitleRaw,
-            targetHeaderLine,
-            targetOwnRangeHash: guard.expectedOwnRangeHash,
-            targetAncestorPath,
-            targetHadIdenticalSibling,
-            baseContentHash: guard.expectedContentHash,
-            text: nextNoteBody,
-          });
-          return {
-            accepted: false,
-            rejectCode: 'stale-target',
-            rescuedDraftId: saved?.entry.draftId,
-            rescuedDraftRevision: saved?.draftRevision,
-          };
-        } else {
-          onNotify?.(`${messages.edit.draftPersistFailedNotice}${nextNoteBody}`);
-        }
-        return { accepted: false, rejectCode: 'stale-target' };
-      }
+      const outcome: CommandDispatchOutcome =
+        command && isNoteEditingSessionValid(session, filePathRef.current, docRef.current)
+          ? await dispatchAndFocus(command, false)
+          : { accepted: false, rejectCode: 'stale-target' };
 
-      const outcome = await dispatchAndFocus(command, false);
       if (outcome.accepted) {
-        const maxDeleteRev = restoredDraftRevision ?? draftSnapshotRevision;
-        void onDeleteMatchingDraft?.(
-          sessionFilePath,
-          'note',
-          targetTitleRaw,
-          targetHeaderLine,
-          targetAncestorPath,
-          guard.expectedOwnRangeHash,
-          guard.expectedContentHash,
-          targetHadIdenticalSibling,
-          maxDeleteRev,
-        );
-        if (restoredDraftId !== undefined) {
-          void onDeleteDraft?.(restoredDraftId, restoredDraftRevision);
+        clearDraftsAfterCommit(session);
+      } else if (outcome.rejectCode !== 'boundary-no-op') {
+        const result = await saveDraftAndNotify(session, nextNoteBody);
+        if (result && 'rescue' in result) return { ...outcome, rescueToken: result.rescue };
+        if (result) {
+          return {
+            ...outcome,
+            rescuedDraftId: result.entry.draftId,
+            rescuedDraftRevision: result.draftRevision,
+          };
         }
-      } else if (outcome.rejectCode !== 'boundary-no-op' && onSaveDraft) {
-        const saved = await saveDraftAndNotify({
-          filePath: sessionFilePath,
-          field: 'note',
-          targetTitleRaw,
-          targetHeaderLine,
-          targetOwnRangeHash: guard.expectedOwnRangeHash,
-          targetAncestorPath,
-          targetHadIdenticalSibling,
-          baseContentHash: guard.expectedContentHash,
-          text: nextNoteBody,
-        });
-        return {
-          ...outcome,
-          rescuedDraftId: saved?.entry.draftId,
-          rescuedDraftRevision: saved?.draftRevision,
-        };
       }
       return outcome;
     },
-    [
-      onDispatchCommand,
-      dispatchAndFocus,
-      onSaveDraft,
-      saveDraftAndNotify,
-      onDeleteMatchingDraft,
-      onDeleteDraft,
-      onNotify,
-      messages,
-    ],
+    [onDispatchCommand, dispatchAndFocus, clearDraftsAfterCommit, saveDraftAndNotify],
   );
 
   const handleRescueNoteDraft = useCallback(
     (session: NoteEditingSession, unsavedBody: string) => {
-      if (!onSaveDraft) return;
-      void saveDraftAndNotify({
-        filePath: session.filePath,
-        field: 'note',
-        targetTitleRaw: session.targetTitleRaw,
-        targetHeaderLine: session.targetHeaderLine,
-        targetOwnRangeHash: session.guard.expectedOwnRangeHash,
-        targetAncestorPath: session.targetAncestorPath,
-        targetHadIdenticalSibling: session.targetHadIdenticalSibling,
-        baseContentHash: session.guard.expectedContentHash,
-        text: unsavedBody,
-      });
+      void saveDraftAndNotify(session, unsavedBody);
     },
-    [onSaveDraft, saveDraftAndNotify],
+    [saveDraftAndNotify],
   );
 
   const handleRestoreTitleDraft = useCallback(
-    (nodeId: string, draftText: string, draftId: string, draftRevision?: number) => {
+    (nodeId: string, text: string, draftId?: string, revision?: number, token?: RescueToken) => {
       if (!doc || !onDispatchCommand || doc.readOnlyReasons.length > 0) return;
+      if (token && onIsCurrentRescue && !onIsCurrentRescue(token)) return;
       const node = doc.nodes.get(nodeId);
       if (!node) return;
-      const resolvedRev = draftRevision ?? onGetDraftRevision?.(draftId);
+      const resolvedRev =
+        revision ?? (draftId === undefined ? undefined : onGetDraftRevision?.(draftId));
       setPopoverOpen(false);
       setStylesOpen(false);
       selectNode(nodeId, doc, filePath);
-      setEditingSession(
-        createEditingSession(
-          filePath,
-          doc,
-          node,
-          draftText,
-          draftId,
-          resolvedRev,
-          resolvedRev ?? onGetDraftSnapshotRevision?.(),
-        ),
-      );
+      setEditingSession(createEditingSession(
+        filePath, doc, node, text, draftId, resolvedRev,
+        resolvedRev ?? onGetDraftSnapshotRevision?.(), token,
+      ));
     },
-    [doc, filePath, onDispatchCommand, selectNode, onGetDraftRevision, onGetDraftSnapshotRevision],
+    [doc, filePath, onDispatchCommand, selectNode, onIsCurrentRescue, onGetDraftRevision, onGetDraftSnapshotRevision],
   );
-
-  const handleInspectDrafts = useCallback(() => {
-    if (!doc || drafts.length === 0) return;
-    let targetId: string | null = null;
-    for (const draft of drafts) {
-      const res = draftResolutions.get(draft.draftId);
-      if (res?.status === 'matched') {
-        targetId = res.nodeId;
-        break;
-      }
-    }
-    if (targetId === null) {
-      for (const draft of drafts) {
-        const res = draftResolutions.get(draft.draftId);
-        if (res?.status === 'ambiguous' && res.candidateNodeIds[0] !== undefined) {
-          targetId = res.candidateNodeIds[0];
-          break;
-        }
-      }
-    }
-    selectNode(targetId ?? doc.rootId, doc, filePath);
-    setStylesOpen(false);
-    setPopoverOpen(true);
-  }, [doc, filePath, drafts, draftResolutions, selectNode]);
 
   const handleReparentNode = useCallback(
     (nodeId: string, targetParentId: string, index: number) => {
@@ -1439,10 +1344,7 @@ export function MindMapApp({
   const handleCopyBranch = useCallback(async (): Promise<void> => {
     if (!doc || effectiveSelectedId === null || !onCopyBranchSubtree) return;
     const node = doc.nodes.get(effectiveSelectedId);
-    if (!node || node.id === doc.rootId || node.kind === 'central-virtual') {
-      onNotify?.(messages.edit.cannotModifyRoot);
-      return;
-    }
+    if (!node) return;
     const originFilePath = filePathRef.current;
     const copied = await onCopyBranchSubtree(node);
     if (copied && filePathRef.current === originFilePath) {
@@ -1515,107 +1417,10 @@ export function MindMapApp({
 
   const handleSplitEdit = useCallback(
     (session: EditingSession, leftTitle: string, rightTitle: string, fullValue: string) => {
-      const {
-        filePath: sessionFilePath,
-        initialTitleRaw,
-        targetHeaderLine,
-        targetAncestorPath,
-        targetHadIdenticalSibling,
-        restoredDraftId,
-        restoredDraftRevision,
-        draftSnapshotRevision,
-        guard,
-      } = session;
-      setEditingSession(null);
-      rootRef.current?.focus();
-      if (!onDispatchCommand) return;
-
-      const submitSeq = ++titleSubmitSeqRef.current;
-      const targetKey = JSON.stringify([
-        sessionFilePath,
-        initialTitleRaw,
-        targetHeaderLine,
-        targetAncestorPath,
-        guard.expectedOwnRangeHash,
-      ]);
-      latestSubmitSeqByTargetRef.current.set(targetKey, submitSeq);
-
-      const rescueFullInput = (
-        customPersistedNotice?: string,
-        reopenOnPersistFailure = false,
-        requireReloadedDocForReopen = false,
-      ): void => {
-        if (onSaveDraft && fullValue.trim().length > 0) {
-          void saveDraftAndNotify(
-            {
-              filePath: sessionFilePath,
-              field: 'title',
-              targetTitleRaw: initialTitleRaw,
-              targetHeaderLine,
-              targetOwnRangeHash: guard.expectedOwnRangeHash,
-              targetAncestorPath,
-              targetHadIdenticalSibling,
-              baseContentHash: guard.expectedContentHash,
-              text: fullValue,
-            },
-            {
-              customPersistedNotice,
-              reopenInlineText: reopenOnPersistFailure ? fullValue : undefined,
-              requireReloadedDocForReopen,
-              reopenSubmitSeq: reopenOnPersistFailure ? submitSeq : undefined,
-            },
-          );
-        } else if (customPersistedNotice) {
-          onNotify?.(customPersistedNotice);
-        }
-      };
-
       const command = buildSplitSiblingCommand(session, filePathRef.current, leftTitle, rightTitle);
-      if (command === null) {
-        if (fullValue.trim().length > 0 && fullValue.trim() !== initialTitleRaw) {
-          rescueFullInput(undefined, true);
-        }
-        return;
-      }
-      if (!isEditingSessionValid(session, filePathRef.current, docRef.current)) {
-        rescueFullInput(`${messages.edit.unsavedInputDiscarded}${fullValue}`, false);
-        return;
-      }
-      void dispatchAndFocus(command, false).then((outcome) => {
-        if (outcome.accepted) {
-          const maxDeleteRev = restoredDraftRevision ?? draftSnapshotRevision;
-          void onDeleteMatchingDraft?.(
-            sessionFilePath,
-            'title',
-            initialTitleRaw,
-            targetHeaderLine,
-            targetAncestorPath,
-            guard.expectedOwnRangeHash,
-            guard.expectedContentHash,
-            targetHadIdenticalSibling,
-            maxDeleteRev,
-          );
-          if (restoredDraftId !== undefined) {
-            void onDeleteDraft?.(restoredDraftId, restoredDraftRevision);
-          }
-        } else if (outcome.rejectCode !== 'boundary-no-op') {
-          if (latestSubmitSeqByTargetRef.current.get(targetKey) !== submitSeq) {
-            return;
-          }
-          rescueFullInput(undefined, true, outcome.rejectCode === 'stale-target');
-        }
-      });
+      submitTitleCommand(session, fullValue, command);
     },
-    [
-      onDispatchCommand,
-      dispatchAndFocus,
-      onSaveDraft,
-      saveDraftAndNotify,
-      onDeleteMatchingDraft,
-      onDeleteDraft,
-      onNotify,
-      messages,
-    ],
+    [submitTitleCommand],
   );
 
   const handleCancelEdit = useCallback(() => {
@@ -2094,6 +1899,11 @@ export function MindMapApp({
             <button type="button" className="ito-btn ito-btn-primary" onClick={() => onOpenMarkdown()}>
               {messages.blocked.openInMarkdown}
             </button>
+            {allDraftCount > 0 && onOpenAllDrafts && (
+              <button type="button" className="ito-btn ito-status-draft-btn" onClick={onOpenAllDrafts}>
+                {messages.status.draftsBadge}: {allDraftCount}
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -2215,6 +2025,18 @@ export function MindMapApp({
               const status = draftResolutions.get(d.draftId)?.status;
               return status === 'ambiguous' || status === 'unmatched';
             })}
+            nodeRescues={fileRescues.filter((rescue) => {
+              const res = draftResolutions.get(rescue.rescueId);
+              return res?.status === 'matched' && res.nodeId === selectedNode.id;
+            })}
+            ambiguousRescues={fileRescues.filter((rescue) => {
+              const status = draftResolutions.get(rescue.rescueId)?.status;
+              return status === 'ambiguous' || status === 'unmatched';
+            })}
+            isCurrentRescue={onIsCurrentRescue}
+            onRestoreTitleRescue={(id, text, token) =>
+              handleRestoreTitleDraft(id, text, undefined, undefined, token)
+            }
             unpersistedDraftIds={unpersistedDraftIds}
             draftRevisions={draftRevisions}
             noteCommitTriggerRef={noteCommitTriggerRef}
@@ -2223,7 +2045,7 @@ export function MindMapApp({
             onRescueNoteDraft={handleRescueNoteDraft}
             onRestoreTitleDraft={handleRestoreTitleDraft}
             onDeleteDraft={
-              onDeleteDraft ? (id, expectedRev) => void onDeleteDraft(id, expectedRev) : undefined
+              onDeleteDraft ? (id, expectedRev) => void onDeleteDraft(id, expectedRev).then(handleDeleteResult) : undefined
             }
             onCopyDraftText={handleCopyDraftText}
             activeTagFilter={structuredFilter.tag}
@@ -2258,7 +2080,7 @@ export function MindMapApp({
           zoomPercent={zoomPercent}
           focusMode={focusMode}
           stylesOpen={stylesOpen}
-          draftCount={drafts.length}
+          draftCount={allDraftCount}
           messages={messages}
           canEdit={onDispatchCommand !== undefined}
           filterActive={visibility.filterActive}
@@ -2266,7 +2088,7 @@ export function MindMapApp({
           onZoomReset={handleZoomReset}
           onCycleFocus={handleCycleFocus}
           onToggleStyles={handleToggleStyles}
-          onInspectDrafts={handleInspectDrafts}
+          onInspectDrafts={onOpenAllDrafts}
         />
       </div>
     </div>

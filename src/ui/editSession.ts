@@ -1,6 +1,10 @@
 import type { MindMapDocument, TopicNode } from '../core/model';
 import type { PatchGuard, SemanticCommand } from '../core/patch/commands';
-import { buildAncestorPath, hasIdenticalStructuralSibling } from '../sync/DraftStore';
+import {
+  buildAncestorPath,
+  hasIdenticalStructuralSibling,
+  type RescueToken,
+} from '../sync/DraftStore';
 
 export interface EditingSession {
   readonly filePath: string;
@@ -20,6 +24,7 @@ export interface EditingSession {
   readonly restoredDraftRevision?: number;
   /** Monotonic DraftStore snapshot revision when this session began (protects newer drafts on commit). */
   readonly draftSnapshotRevision?: number;
+  readonly rescueToken?: RescueToken;
   readonly guard: PatchGuard;
 }
 
@@ -40,6 +45,8 @@ export interface NoteEditingSession {
   readonly restoredDraftRevision?: number;
   /** Monotonic DraftStore snapshot revision when this session began (or last rescued). */
   readonly draftSnapshotRevision?: number;
+  readonly rescueToken?: RescueToken;
+  readonly rescueOriginalText?: string;
   readonly guard: PatchGuard;
 }
 
@@ -64,6 +71,7 @@ export function createEditingSession(
   restoredDraftId?: string,
   restoredDraftRevision?: number,
   draftSnapshotRevision?: number,
+  rescueToken?: RescueToken,
 ): EditingSession {
   return {
     filePath,
@@ -76,6 +84,7 @@ export function createEditingSession(
     restoredDraftId,
     restoredDraftRevision,
     draftSnapshotRevision,
+    rescueToken,
     guard: buildPatchGuard(doc, node),
   };
 }
@@ -87,6 +96,8 @@ export function createNoteEditingSession(
   restoredDraftId?: string,
   restoredDraftRevision?: number,
   draftSnapshotRevision?: number,
+  rescueToken?: RescueToken,
+  rescueOriginalText?: string,
 ): NoteEditingSession {
   return {
     filePath,
@@ -98,6 +109,8 @@ export function createNoteEditingSession(
     restoredDraftId,
     restoredDraftRevision,
     draftSnapshotRevision,
+    rescueToken,
+    rescueOriginalText,
     initialNoteText: node.noteText ?? '',
     guard: buildPatchGuard(doc, node),
   };

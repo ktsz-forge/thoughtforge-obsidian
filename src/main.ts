@@ -131,6 +131,10 @@ function parseStoredPluginData(raw: unknown): {
 
 export default class ThoughtForgePlugin extends Plugin {
   private pluginData: PluginDataV1 = DEFAULT_PLUGIN_DATA;
+  private saveQueue: Promise<void> = Promise.resolve();
+  private settingsRevision = 0;
+  private pendingSettings: { settings: PluginSettings; revision: number } | null = null;
+  private settingsTab: MindMapSettingTab | null = null;
   private dataWritable = true;
   private fileCoordinator: FileCoordinator | null = null;
   private draftStore: DraftStore | null = null;
@@ -141,7 +145,7 @@ export default class ThoughtForgePlugin extends Plugin {
   messages: Messages = getMessages('en');
 
   get mindMapSettings(): PluginSettings {
-    return this.pluginData.settings;
+    return this.pendingSettings?.settings ?? this.pluginData.settings;
   }
 
   getMetadataProvider(): ObsidianMetadataProvider {
@@ -202,23 +206,26 @@ export default class ThoughtForgePlugin extends Plugin {
     return this.fileCoordinator;
   }
 
+  private persist(update: (current: PluginDataV1) => PluginDataV1): Promise<void> {
+    const run = this.saveQueue.then(async () => {
+      if (!this.dataWritable) throw new Error('storage-unavailable');
+      const next = update(this.pluginData);
+      await this.saveData(next);
+      this.pluginData = next;
+    });
+    this.saveQueue = run.catch(() => undefined);
+    return run;
+  }
+
   getDraftStore(): DraftStore {
     if (this.draftStore === null) {
       this.draftStore = new DraftStore(this.pluginData.drafts, async (nextDrafts) => {
-        this.pluginData = {
-          ...this.pluginData,
-          drafts: nextDrafts,
-        };
-        let persisted = false;
-        if (this.dataWritable) {
-          try {
-            await this.saveData(this.pluginData);
-            persisted = true;
-          } catch {
-            persisted = false;
-          }
+        try {
+          await this.persist((current) => ({ ...current, drafts: nextDrafts }));
+          return true;
+        } catch {
+          return false;
         }
-        return persisted;
       });
       this.draftStore.subscribe(() => {
         this.refreshAllViews();
@@ -244,13 +251,15 @@ export default class ThoughtForgePlugin extends Plugin {
 
     const loaded = parseStoredPluginData(await this.loadData());
     this.pluginData = loaded.data;
+    this.pendingSettings = null;
     this.dataWritable = loaded.writable;
     this.draftStore = null;
     this.getDraftStore();
 
     this.registerView(MINDMAP_VIEW_TYPE, (leaf) => new MindMapView(leaf, this));
     registerPluginCommands(this);
-    this.addSettingTab(new MindMapSettingTab(this.app, this));
+    this.settingsTab = new MindMapSettingTab(this.app, this);
+    this.addSettingTab(this.settingsTab);
 
     this.registerEvent(
       this.app.vault.on('create', (abstractFile) => {
@@ -371,18 +380,24 @@ export default class ThoughtForgePlugin extends Plugin {
     // Workspace view cleanup is handled via MindMapView.onClose().
   }
 
-  async updateSettings(patch: Partial<PluginSettings>): Promise<void> {
-    this.pluginData = {
-      ...this.pluginData,
-      settings: {
-        ...this.pluginData.settings,
-        ...patch,
-      },
-    };
-    if (this.dataWritable) {
-      await this.saveData(this.pluginData);
-    }
+  async updateSettings(patch: Partial<PluginSettings>, sourceTab?: MindMapSettingTab): Promise<void> {
+    const settings = { ...this.mindMapSettings, ...patch };
+    const revision = ++this.settingsRevision;
+    this.pendingSettings = { settings, revision };
     this.refreshAllViews();
+    if (
+      this.settingsTab && this.settingsTab !== sourceTab &&
+      this.settingsTab.containerEl?.getClientRects().length
+    ) {
+      this.settingsTab.display();
+    }
+    if (!this.dataWritable) return;
+    try {
+      await this.persist((current) => ({ ...current, settings }));
+      if (this.pendingSettings?.revision === revision) this.pendingSettings = null;
+    } catch {
+      new Notice(this.messages.notices.settingsPersistFailed);
+    }
   }
 
   async openFileAsMindMap(

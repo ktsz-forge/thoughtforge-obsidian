@@ -4,10 +4,44 @@ import { parseMarkdownToMap } from '../../src/core/parser';
 import {
   buildAncestorPath,
   DraftStore,
+  type SaveDraftInput,
   hasIdenticalStructuralSibling,
   resolveDraftNodeId,
   resolveDraftTarget,
 } from '../../src/sync/DraftStore';
+
+async function saveWithinLimits(store: DraftStore, input: SaveDraftInput) {
+  const result = await store.saveDraft(input);
+  if (result.status === 'over-limit') throw new Error('Unexpected draft limit');
+  return result;
+}
+
+function draftInput(filePath: string, text: string): SaveDraftInput {
+  return { filePath, field: 'note', targetTitleRaw: 'Item', baseContentHash: 'h', text };
+}
+
+function fullDrafts(): DraftEntry[] {
+  return Array.from({ length: 50 }, (_, i) => ({
+    ...draftInput(`other-${i}.md`, 'other'),
+    draftId: `d${i}`,
+    savedAt: 0,
+    deviceId: 'test',
+  }));
+}
+
+async function overLimitRescue(store: DraftStore, input: SaveDraftInput) {
+  const result = await store.saveDraft(input);
+  if (result.status !== 'over-limit') throw new Error('Expected an over-limit rescue');
+  return result.rescue;
+}
+
+function gate() {
+  let open!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { open, wait };
+}
 
 describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution)', () => {
   it('saves, upserts, finds, deletes, and renames drafts while persisting snapshots', async () => {
@@ -22,7 +56,7 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
     );
 
     // Save a note draft
-    const { entry: d1, persisted: d1Persisted } = await store.saveDraft({
+    const { entry: d1, status: d1Status } = await saveWithinLimits(store, {
       filePath: 'notes/a.md',
       field: 'note',
       targetTitleRaw: 'Topic A',
@@ -33,13 +67,13 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
       baseContentHash: 'hash1',
       text: 'Unsaved paragraph 1',
     });
-    expect(d1Persisted).toBe(true);
+    expect(d1Status).toBe('saved');
     expect(d1.field).toBe('note');
     expect(d1.deviceId).toBe('dev-test');
     expect(store.listDraftsForFile('notes/a.md')).toHaveLength(1);
 
     // Upsert same (filePath, field, targetTitleRaw, ancestorPath, ownRangeHash, headerLine) updates text
-    const { entry: d1Updated } = await store.saveDraft({
+    const { entry: d1Updated } = await saveWithinLimits(store, {
       filePath: 'notes/a.md',
       field: 'note',
       targetTitleRaw: 'Topic A',
@@ -57,7 +91,7 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
     );
 
     // Separate field:'title' draft on same topic coexists cleanly
-    const { entry: dTitle } = await store.saveDraft({
+    const { entry: dTitle } = await saveWithinLimits(store, {
       filePath: 'notes/a.md',
       field: 'title',
       targetTitleRaw: 'Topic A',
@@ -86,28 +120,376 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
     expect(persistedSnapshots.length).toBeGreaterThanOrEqual(5);
   });
 
-  it('caps stored drafts at 50 entries and truncates oversized text at 64 KB', async () => {
-    const store = new DraftStore([], async () => true, 'dev-cap');
-    for (let i = 0; i < 55; i += 1) {
-      await store.saveDraft({
-        filePath: 'notes/many.md',
-        field: 'note',
-        targetTitleRaw: `Topic ${i}`,
-        baseContentHash: 'h',
-        text: `Draft ${i}`,
-      });
-    }
-    expect(store.getAllDrafts().length).toBe(50);
-
-    const huge = 'x'.repeat(70 * 1024);
-    const { entry: saved } = await store.saveDraft({
-      filePath: 'notes/huge.md',
-      field: 'note',
-      targetTitleRaw: 'Big',
-      baseContentHash: 'h',
-      text: huge,
+  it('keeps all 65,536 UTF-16 units, rescuing the whole input when one more unit is added', async () => {
+    const writes: Array<readonly DraftEntry[]> = [];
+    const store = new DraftStore([], async (drafts) => {
+      writes.push(drafts);
+      return true;
     });
-    expect(saved.text.length).toBe(64 * 1024);
+    const boundary = '😀'.repeat(32_768);
+    await saveWithinLimits(store, draftInput('A.md', boundary));
+    const oversized = boundary + '!';
+    const rescue = await overLimitRescue(store, draftInput('A.md', oversized));
+    expect(rescue).toMatchObject({
+      reason: 'text-too-long',
+      limit: 65_536,
+      input: { text: oversized },
+    });
+    expect(writes.map((snapshot) => snapshot.map((d) => d.text))).toEqual([[boundary]]);
+    expect(store.getAllDrafts().map((d) => d.text)).toEqual([boundary]);
+    expect((await store.retryRescue(rescue))?.status).toBe('over-limit');
+    expect(store.getOverLimitRescues()).toEqual([rescue]);
+    expect(writes).toHaveLength(1);
+  });
+
+  it('updates a full store without eviction and retries a 51st draft after freeing a slot', async () => {
+    const store = new DraftStore([], async () => true);
+    for (let i = 0; i < 50; i += 1) {
+      await saveWithinLimits(store, draftInput(`file-${i}.md`, `draft ${i}`));
+    }
+    const updated = await saveWithinLimits(store, draftInput('file-0.md', 'updated'));
+    expect(updated.status).toBe('saved');
+    const before = [...store.getAllDrafts()];
+    const rescue = await overLimitRescue(store, draftInput('new.md', 'draft 51'));
+    expect(rescue.reason).toBe('too-many-drafts');
+    expect(store.getAllDrafts()).toEqual(before);
+    expect((await store.deleteDraft(updated.entry.draftId, updated.draftRevision)).status).toBe('deleted');
+    expect((await store.retryRescue(rescue))?.status).toBe('saved');
+    expect(store.getOverLimitRescues()).toHaveLength(0);
+    expect(store.getAllDrafts()).toHaveLength(50);
+    expect(store.listDraftsForFile('new.md')[0]?.text).toBe('draft 51');
+  });
+
+  it.each(['retry', 'other draft'] as const)('confirms a pending discard after a successful snapshot (%s)', async (action) => {
+    let disk: readonly DraftEntry[] = [];
+    let allowWrites = true;
+    const store = new DraftStore([], async (snapshot) => {
+      if (allowWrites) disk = snapshot;
+      return allowWrites;
+    });
+    const a = await saveWithinLimits(store, draftInput('A.md', 'original'));
+    allowWrites = false;
+    expect((await store.deleteDraft(a.entry.draftId, a.draftRevision)).status).toBe('persist-failed');
+    expect(disk.map((d) => d.text)).toEqual(['original']);
+    const [pending] = store.getPendingDeleteDrafts();
+    if (!pending) throw new Error('Missing pending discard');
+    expect(pending.entry.draftId).toBe(a.entry.draftId);
+    expect(store.getAllDrafts()).toEqual([]);
+    allowWrites = true;
+    if (action === 'retry') {
+      expect((await store.retryDiscardDraft(a.entry.draftId, pending.deletedAtRev)).status).toBe('deleted');
+    } else {
+      await saveWithinLimits(store, draftInput('B.md', 'unrelated'));
+    }
+    expect(store.getPendingDeleteDrafts()).toEqual([]);
+    expect(disk.find((d) => d.filePath === 'A.md')).toBeUndefined();
+    const reloaded = new DraftStore(disk, async () => true);
+    expect(reloaded.listDraftsForFile('A.md')).toEqual([]);
+  });
+
+  it('leaves a later discard pending if an earlier snapshot succeeds and the discard fails', async () => {
+    const started = gate();
+    const release = gate();
+    let disk: readonly DraftEntry[] = [];
+    const store = new DraftStore([], async (snapshot) => {
+      if (snapshot.length === 2) {
+        started.open();
+        await release.wait;
+      }
+      if (!snapshot.some((d) => d.filePath === 'A.md')) return false;
+      disk = snapshot;
+      return true;
+    });
+    const a = await saveWithinLimits(store, draftInput('A.md', 'A'));
+    const saving = saveWithinLimits(store, draftInput('B.md', 'B'));
+    await started.wait;
+    const removing = store.deleteDraft(a.entry.draftId, a.draftRevision);
+    release.open();
+    await saving;
+    expect((await removing).status).toBe('persist-failed');
+    expect(disk.map((d) => d.text)).toEqual(['A', 'B']);
+    expect(store.getPendingDeleteDrafts().map((d) => d.entry.text)).toEqual(['A']);
+  });
+
+  it('updates file paths for pending and memory-only rows when a file has no active drafts', async () => {
+    let allowWrites = true;
+    const store = new DraftStore([], async () => allowWrites);
+    const active = await saveWithinLimits(store, draftInput('A.md', 'note draft'));
+    allowWrites = false;
+    await store.deleteDraft(active.entry.draftId, active.draftRevision);
+    const title: SaveDraftInput = { ...draftInput('A.md', 't'.repeat(65_537)), field: 'title' };
+    const rescue = await overLimitRescue(store, title);
+    await store.renameFilePath('A.md', 'renamed.md');
+    expect(store.getAllDrafts()).toHaveLength(0);
+    expect(store.getPendingDeleteDrafts().map((d) => d.entry.filePath)).toEqual(['renamed.md']);
+    expect(store.getOverLimitRescues().map((r) => r.input.filePath)).toEqual(['renamed.md']);
+
+    allowWrites = true;
+    const result = await store.saveRescueEdit({ ...title, text: 'edited before rename' }, rescue, title.text);
+    expect(result?.status).toBe('saved');
+    expect(store.listDraftsForFile('A.md')).toEqual([]);
+    expect(store.listDraftsForFile('renamed.md').map((d) => d.text)).toEqual(['edited before rename']);
+  });
+
+  it('keeps the new input when an older discard finishes and its modal row is retried', async () => {
+    const started = gate();
+    const release = gate();
+    let disk: readonly DraftEntry[] = [];
+    const store = new DraftStore([], async (snapshot) => {
+      if (snapshot.length === 0) {
+        started.open();
+        await release.wait;
+      }
+      disk = snapshot;
+      return true;
+    });
+    const old = await saveWithinLimits(store, draftInput('A.md', 'old'));
+    const removing = store.deleteDraft(old.entry.draftId, old.draftRevision);
+    await started.wait;
+    const [pending] = store.getPendingDeleteDrafts();
+    if (!pending) throw new Error('Expected a pending discard');
+    const saving = saveWithinLimits(store, draftInput('A.md', 'new'));
+    release.open();
+    await removing;
+    expect((await saving).status).toBe('saved');
+    expect((await store.retryDiscardDraft(old.entry.draftId, pending.deletedAtRev)).status).toBe('noop');
+    expect(disk.map((d) => d.text)).toEqual(['new']);
+    expect(store.getAllDrafts()).toEqual(disk);
+  });
+
+  it('resolves one rescue and rejects stale row actions without writing or touching another file', async () => {
+    let writes = 0;
+    const store = new DraftStore([], async () => {
+      writes += 1;
+      return true;
+    });
+    const long = 'x'.repeat(65_537);
+    const first = await overLimitRescue(store, draftInput('A.md', long));
+    const second = await overLimitRescue(store, draftInput('B.md', long + 'B'));
+    expect(store.getOverLimitRescues().map((r) => r.input.text).sort()).toEqual([long, long + 'B']);
+    expect((await store.resolveRescue(first)).status).toBe('deleted');
+    expect(store.getOverLimitRescues()).toEqual([second]);
+    expect(await store.retryRescue(first, 'stale')).toBeNull();
+    expect(store.discardRescue(first).status).toBe('noop');
+    expect(writes).toBe(0);
+  });
+
+  it('preserves a newer rescue from another pane when the old editor or list acts', async () => {
+    let writes = 0;
+    const store = new DraftStore([], async () => {
+      writes += 1;
+      return true;
+    });
+    const input = draftInput('A.md', 'x'.repeat(65_537));
+    const old = await overLimitRescue(store, input);
+    const next = await overLimitRescue(store, { ...input, text: input.text + 'newer' });
+    expect(next.revision).toBeGreaterThan(old.revision);
+    expect((await store.resolveRescue(old)).status).toBe('noop');
+    expect(store.discardRescue(old).status).toBe('noop');
+    expect(await store.retryRescue(old, 'short')).toBeNull();
+    const failedEdit = { ...input, text: 'stale failed edit' };
+    const saved = await store.saveRescueEdit(failedEdit, old, input.text);
+    if (saved?.status !== 'concurrent-edit') throw new Error('Missing independent rescue');
+    expect(await store.saveRescueEdit(failedEdit, old, input.text)).toEqual(saved);
+    expect(store.retainRescueEdit(old, input, failedEdit.text)).toEqual(saved.rescue);
+    expect(store.getOverLimitRescues()).toEqual([next]);
+    const conflicts = store.getRescues().filter((r) => r.reason === 'concurrent-edit');
+    expect(conflicts).toEqual([saved.rescue]);
+    expect(saved.rescue.input.text).toBe(failedEdit.text);
+    expect(saved.rescue.rescueId).not.toBe(next.rescueId);
+    expect((await store.resolveRescue(saved.rescue)).status).toBe('deleted');
+    expect(store.getRescues()).toEqual([next]);
+    expect(writes).toBe(0);
+  });
+
+  it('updates a current memory edit synchronously and gives stale editor changes their own token', async () => {
+    const writes: Array<readonly string[]> = [];
+    const store = new DraftStore([], async (snapshot) => {
+      writes.push(snapshot.map((draft) => draft.text));
+      return true;
+    });
+    const input = draftInput('A.md', 'X'.repeat(65_537));
+    const original = await overLimitRescue(store, input);
+    const edit = store.retainRescueEdit(original, input, 'revised');
+    if (!edit) throw new Error('Missing updated rescue');
+    expect(edit.rescueId).toBe(original.rescueId);
+    expect(edit.revision).toBeGreaterThan(original.revision);
+    expect(edit.input.text).toBe('revised');
+    store.retainRescueEdit(edit, edit.input, edit.input.text);
+    expect(store.getRescues()).toEqual([edit]);
+    expect(writes).toEqual([]);
+
+    await saveWithinLimits(store, { ...input, text: 'normal' });
+    const conflict = store.retainRescueEdit(edit, edit.input, 'my other edit');
+    if (!conflict) throw new Error('Missing stale editor rescue');
+    expect(conflict.rescueId).not.toBe(original.rescueId);
+    expect(conflict.reason).toBe('concurrent-edit');
+    expect(store.retainRescueEdit(edit, edit.input, 'my other edit')).toEqual(conflict);
+    expect((await store.resolveRescue(conflict)).status).toBe('deleted');
+    expect(store.getRescues().map((row) => row.input.text)).toEqual(['revised']);
+    expect(store.getAllDrafts().map((row) => row.text)).toEqual(['normal']);
+    expect(writes).toEqual([['normal']]);
+  });
+
+  it('discards a rescue transferred to a pending write when its Markdown edit succeeds', async () => {
+    const started = gate();
+    const release = gate();
+    const writes: Array<readonly string[]> = [];
+    const store = new DraftStore(fullDrafts(), async (snapshot) => {
+      const textsForA = snapshot.filter((d) => d.filePath === 'A.md').map((d) => d.text);
+      if (textsForA.length) {
+        started.open();
+        await release.wait;
+      }
+      writes.push(textsForA);
+      return true;
+    });
+    const rescue = await overLimitRescue(store, draftInput('A.md', 'X'));
+    await store.deleteDraft('d0');
+    const retry = store.retryRescue(rescue);
+    await started.wait;
+    const cleanup = store.resolveRescue(rescue);
+    release.open();
+    await Promise.all([retry, cleanup]);
+    expect(writes).toEqual([[], ['X'], []]);
+    expect(store.listDraftsForFile('A.md')).toEqual([]);
+    expect(store.getPendingDeleteDrafts()).toEqual([]);
+    expect(store.getOverLimitRescues()).toEqual([]);
+  });
+
+  it('keeps a later normal draft when resolving a rescue already transferred by retry', async () => {
+    const writes: Array<readonly string[]> = [];
+    const store = new DraftStore(fullDrafts(), async (snapshot) => {
+      writes.push(snapshot.filter((d) => d.filePath === 'A.md').map((d) => d.text));
+      return true;
+    });
+    const input = draftInput('A.md', 'X');
+    const rescue = await overLimitRescue(store, input);
+    await store.deleteDraft('d0');
+    expect((await store.retryRescue(rescue))?.status).toBe('saved');
+    await saveWithinLimits(store, { ...input, text: 'newer draft' });
+    expect((await store.resolveRescue(rescue)).status).toBe('noop');
+    expect(writes).toEqual([[], ['X'], ['newer draft']]);
+    expect(store.listDraftsForFile('A.md').map((d) => d.text)).toEqual(['newer draft']);
+  });
+
+  it('invalidates the old rescue row when another pane saves a normal draft for the same target', async () => {
+    const writes: Array<readonly string[]> = [];
+    const store = new DraftStore([], async (snapshot) => {
+      writes.push(snapshot.map((draft) => draft.text));
+      return true;
+    });
+    const input = draftInput('A.md', 'X'.repeat(65_537));
+    const rescue = await overLimitRescue(store, input);
+    const normal = await saveWithinLimits(store, { ...input, text: 'Y' });
+    expect(normal.status).toBe('saved');
+
+    expect(await store.retryRescue(rescue, 'old row')).toBeNull();
+    expect(store.discardRescue(rescue).status).toBe('noop');
+    expect((await store.resolveRescue(rescue)).status).toBe('noop');
+    expect(await store.saveRescueEdit(input, rescue, input.text)).toBeNull();
+    expect(writes).toEqual([['Y']]);
+    expect(store.getAllDrafts().map((draft) => draft.text)).toEqual(['Y']);
+
+    const [current] = store.getOverLimitRescues();
+    if (!current) throw new Error('Missing rescue after normal draft save');
+    expect(current.input.text).toBe(input.text);
+    expect(current.revision).toBeGreaterThan(rescue.revision);
+    expect(store.discardRescue(current).status).toBe('deleted');
+    expect(store.getOverLimitRescues()).toEqual([]);
+    expect(writes).toEqual([['Y']]);
+  });
+
+  it('invalidates old normal-draft actions when a newer rescue arrives during its write', async () => {
+    const started = gate();
+    const release = gate();
+    let attempts = 0;
+    let disk: readonly DraftEntry[] = [];
+    const store = new DraftStore([], async (snapshot) => {
+      attempts += 1;
+      if (attempts === 1) {
+        started.open();
+        await release.wait;
+        return false;
+      }
+      disk = snapshot;
+      return true;
+    });
+    const input = draftInput('A.md', 'ordinary input');
+    const oldSave = saveWithinLimits(store, input);
+    await started.wait;
+    const [draft] = store.getAllDrafts();
+    if (!draft) throw new Error('Missing normal draft');
+    const oldRevision = store.getDraftRevision(draft.draftId);
+    if (oldRevision === undefined) throw new Error('Missing normal draft revision');
+    const rescue = await overLimitRescue(store, { ...input, text: 'Z'.repeat(65_537) });
+    const newRevision = store.getDraftRevision(draft.draftId);
+    if (newRevision === undefined) throw new Error('Missing refreshed row revision');
+    const staleRetry = store.retryDraft(draft.draftId, oldRevision);
+    const staleDiscard = store.deleteDraft(draft.draftId, oldRevision);
+    release.open();
+
+    expect((await oldSave).status).toBe('persist-failed');
+    expect(await staleRetry).toBeNull();
+    expect((await staleDiscard).status).toBe('noop');
+    expect(attempts).toBe(1);
+    expect(newRevision).toBeGreaterThan(oldRevision);
+    expect(store.getDraftRevision(draft.draftId)).toBe(newRevision);
+    expect(store.isLatestDraftRevision(draft.draftId, oldRevision)).toBe(false);
+    expect(store.getOverLimitRescues()).toEqual([rescue]);
+    expect(store.getAllDrafts().map((entry) => entry.text)).toEqual([input.text]);
+
+    expect((await store.retryDraft(draft.draftId, newRevision))?.status).toBe('saved');
+    expect(disk.map((entry) => entry.text)).toEqual([input.text]);
+    expect(store.getOverLimitRescues().map((entry) => entry.input.text)).toEqual([rescue.input.text]);
+  });
+
+  it.each(['draft', 'rescue'] as const)('retains a late session failure alongside a newer %s on the same target', async (kind) => {
+    let writes = 0;
+    const store = new DraftStore([], async () => {
+      writes += 1;
+      return true;
+    });
+    const startRevision = store.getSnapshotRevision();
+    const input = draftInput('A.md', kind === 'rescue' ? 'Z'.repeat(65_537) : 'Z');
+    const latest = await store.saveDraft(input);
+    expect(latest.status).toBe(kind === 'rescue' ? 'over-limit' : 'saved');
+    const originalWrites = writes;
+
+    const late = await store.saveSessionDraft({ ...input, text: 'X' }, startRevision);
+    if (late.status !== 'concurrent-edit') throw new Error('Missing late session edit');
+    expect(late.rescue.input.text).toBe('X');
+    expect(store.getRescues()).toContainEqual(late.rescue);
+    expect(writes).toBe(originalWrites);
+    if (latest.status === 'saved') {
+      expect(store.getDraftRevision(latest.entry.draftId)).toBe(latest.draftRevision);
+      expect(store.listDraftsForFile('A.md')).toEqual([latest.entry]);
+    } else if (latest.status === 'over-limit') {
+      expect(store.getOverLimitRescues()).toEqual([latest.rescue]);
+      expect(latest.rescue.input.text).toBe(input.text);
+    } else {
+      throw new Error('Unexpected newer draft write failure');
+    }
+
+    const other = await store.saveSessionDraft(draftInput('B.md', 'other'), startRevision);
+    expect(other.status).toBe('saved');
+    expect(store.listDraftsForFile('B.md').map((entry) => entry.text)).toEqual(['other']);
+    expect(writes).toBe(originalWrites + 1);
+  });
+
+  it('keeps the edited rescue recoverable after a persistence failure and retries only its current revision', async () => {
+    let allowWrites = false;
+    const store = new DraftStore([], async () => allowWrites);
+    const input = draftInput('A.md', 'x'.repeat(65_537));
+    const rescue = await overLimitRescue(store, input);
+    const result = await store.saveRescueEdit({ ...input, text: 'my edited text' }, rescue);
+    if (result?.status !== 'persist-failed') throw new Error('Expected a failed draft write');
+    expect(store.getAllDrafts().map((d) => d.text)).toEqual(['my edited text']);
+    expect(store.getUnpersistedDraftIds().has(result.entry.draftId)).toBe(true);
+    allowWrites = true;
+    expect(await store.retryDraft(result.entry.draftId, result.draftRevision - 1)).toBeNull();
+    expect((await store.retryDraft(result.entry.draftId, result.draftRevision))?.status).toBe('saved');
+    expect(store.getUnpersistedDraftIds().size).toBe(0);
   });
 
   it('never mis-binds B draft to A when blank lines shift A onto B original line (PR #6 P1-1 regression)', async () => {
@@ -133,7 +515,7 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
     expect(memoB0.headerLine).toBe(5);
 
     const store = new DraftStore([], async () => true, 'dev-p1');
-    const { entry: draftB } = await store.saveDraft({
+    const { entry: draftB } = await saveWithinLimits(store, {
       filePath: 'notes/p1.md',
       field: 'note',
       targetTitleRaw: memoB0.titleRaw,
@@ -301,7 +683,7 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
     expect(hasIdenticalStructuralSibling(parsedBefore.document, memo2Before)).toBe(false);
 
     const store = new DraftStore([], async () => true, 'dev-same-parent');
-    const { entry: draft2 } = await store.saveDraft({
+    const { entry: draft2 } = await saveWithinLimits(store, {
       filePath: 'notes/same-parent.md',
       field: 'note',
       targetTitleRaw: memo2Before.titleRaw,
@@ -412,7 +794,7 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
     if (!emptySecond) throw new Error('missing emptySecond');
     expect(hasIdenticalStructuralSibling(parsedEmptyBefore.document, emptySecond)).toBe(true);
 
-    const { entry: emptyDraft } = await store.saveDraft({
+    const { entry: emptyDraft } = await saveWithinLimits(store, {
       filePath: 'notes/empty-twins.md',
       field: 'note',
       targetTitleRaw: emptySecond.titleRaw,
@@ -558,7 +940,7 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
     const store = new DraftStore([legacyPr6Draft], async () => true, 'dev-pr7');
 
     // Saving a new draft on surviving 1st "メモ" (even on shifted line 4!) must NOT overwrite PR #6 draft
-    const { entry: firstNewDraft } = await store.saveDraft({
+    const { entry: firstNewDraft } = await saveWithinLimits(store, {
       filePath: 'notes/pr6-upgrade.md',
       field: 'note',
       targetTitleRaw: survivingFirst.titleRaw,
@@ -605,7 +987,7 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
     );
   });
 
-  it('reports persisted=false and marks drafts unpersisted when storage is unwritable or throws', async () => {
+  it('reports persistence failure and marks drafts unpersisted when storage is unwritable or throws', async () => {
     let allowWrite = false;
     const store = new DraftStore(
       [],
@@ -616,7 +998,7 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
       'dev-unwritable',
     );
 
-    const res1 = await store.saveDraft({
+    const res1 = await saveWithinLimits(store, {
       filePath: 'notes/ro-data.md',
       field: 'title',
       targetTitleRaw: 'Item',
@@ -627,11 +1009,11 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
       baseContentHash: 'doc1',
       text: '# invalid title',
     });
-    expect(res1.persisted).toBe(false);
+    expect(res1.status).toBe('persist-failed');
     expect(store.isDraftPersisted(res1.entry.draftId)).toBe(false);
     expect(store.getUnpersistedDraftIds().has(res1.entry.draftId)).toBe(true);
 
-    // Throwing persist handler also fails closed with persisted=false
+    // A throwing persist handler also returns a persistence failure
     const throwingStore = new DraftStore(
       [],
       async () => {
@@ -639,26 +1021,26 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
       },
       'dev-throw',
     );
-    const resThrow = await throwingStore.saveDraft({
+    const resThrow = await saveWithinLimits(throwingStore, {
       filePath: 'notes/ro-data.md',
       field: 'note',
       targetTitleRaw: 'Item',
       baseContentHash: 'doc1',
       text: 'unsaved note',
     });
-    expect(resThrow.persisted).toBe(false);
+    expect(resThrow.status).toBe('persist-failed');
     expect(throwingStore.isDraftPersisted(resThrow.entry.draftId)).toBe(false);
 
     // Once storage becomes writable again, a subsequent persist clears unpersisted markers
     allowWrite = true;
-    const res2 = await store.saveDraft({
+    const res2 = await saveWithinLimits(store, {
       filePath: 'notes/ro-data.md',
       field: 'note',
       targetTitleRaw: 'Item',
       baseContentHash: 'doc1',
       text: 'now persisted',
     });
-    expect(res2.persisted).toBe(true);
+    expect(res2.status).toBe('saved');
     expect(store.getUnpersistedDraftIds().size).toBe(0);
   });
 
@@ -691,14 +1073,14 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
       'dev-concurrent',
     );
 
-    const pA = store.saveDraft({
+    const pA = saveWithinLimits(store, {
       filePath: 'notes/c.md',
       field: 'note',
       targetTitleRaw: 'A',
       baseContentHash: 'h1',
       text: 'Draft A',
     });
-    const pB = store.saveDraft({
+    const pB = saveWithinLimits(store, {
       filePath: 'notes/c.md',
       field: 'note',
       targetTitleRaw: 'B',
@@ -712,8 +1094,8 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
     firstGate.release?.(true);
     const [resA, resB] = await Promise.all([pA, pB]);
 
-    expect(resA.persisted).toBe(true);
-    expect(resB.persisted).toBe(false);
+    expect(resA.status).toBe('saved');
+    expect(resB.status).toBe('persist-failed');
     expect(writtenSnapshots).toEqual([['Draft A']]);
     expect(store.isDraftPersisted(resA.entry.draftId)).toBe(true);
     expect(store.isDraftPersisted(resB.entry.draftId)).toBe(false);
@@ -744,7 +1126,7 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
       'dev-same-draft',
     );
 
-    const pV1 = store.saveDraft({
+    const pV1 = saveWithinLimits(store, {
       filePath: 'notes/d.md',
       field: 'title',
       targetTitleRaw: 'Topic',
@@ -752,7 +1134,7 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
       baseContentHash: 'h1',
       text: 'v1',
     });
-    const pV2 = store.saveDraft({
+    const pV2 = saveWithinLimits(store, {
       filePath: 'notes/d.md',
       field: 'title',
       targetTitleRaw: 'Topic',
@@ -766,8 +1148,8 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
     const [resV1, resV2] = await Promise.all([pV1, pV2]);
 
     expect(resV1.entry.draftId).toBe(resV2.entry.draftId);
-    expect(resV1.persisted).toBe(true);
-    expect(resV2.persisted).toBe(false);
+    expect(resV1.status).toBe('saved');
+    expect(resV2.status).toBe('persist-failed');
     expect(store.isDraftPersisted(resV2.entry.draftId)).toBe(false);
     expect(store.getUnpersistedDraftIds().has(resV2.entry.draftId)).toBe(true);
   });
@@ -795,7 +1177,7 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
       'dev-rev-guard',
     );
 
-    const pV1 = store.saveDraft({
+    const pV1 = saveWithinLimits(store, {
       filePath: 'notes/e.md',
       field: 'title',
       targetTitleRaw: 'Target',
@@ -806,7 +1188,7 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
       baseContentHash: 'doc-h1',
       text: '# v1',
     });
-    const pV2 = store.saveDraft({
+    const pV2 = saveWithinLimits(store, {
       filePath: 'notes/e.md',
       field: 'title',
       targetTitleRaw: 'Target',
@@ -842,15 +1224,16 @@ describe('DraftStore (M2-c field:title|note persistence & fail-closed resolution
       resV1.draftRevision,
     );
     const deletedDirectStale = await store.deleteDraft(resV1.entry.draftId, resV1.draftRevision);
-    expect(deletedMatchingStale).toBe(false);
-    expect(deletedDirectStale).toBe(false);
+    expect(deletedMatchingStale.status).toBe('noop');
+    expect(deletedDirectStale.status).toBe('noop');
     expect(store.listDraftsForFile('notes/e.md').map((d) => d.text)).toEqual([
       '# v2 with additional text',
     ]);
 
-    // Committing from the latest session (expectedRevision = resV2.draftRevision) deletes cleanly!
+    // The latest revision can be discarded, but storage is still unavailable.
     const deletedLatest = await store.deleteDraft(resV2.entry.draftId, resV2.draftRevision);
-    expect(deletedLatest).toBe(true);
+    expect(deletedLatest.status).toBe('persist-failed');
+    expect(store.getPendingDeleteDrafts().map((d) => d.entry.text)).toEqual(['# v2 with additional text']);
     expect(store.listDraftsForFile('notes/e.md')).toHaveLength(0);
   });
 });

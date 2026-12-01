@@ -1123,3 +1123,28 @@
   font-size: 13px;
   color: var(--text-muted);
 }
+
+/* All-file draft recovery uses native modal controls and the active Obsidian theme. */
+.ito-all-drafts-row {
+  display: grid;
+  gap: var(--size-4-2);
+  padding: var(--size-4-3) 0;
+  border-top: 1px solid var(--background-modifier-border);
+}
+.ito-all-drafts-path,
+.ito-all-drafts-meta {
+  overflow-wrap: anywhere;
+}
+.ito-all-drafts-meta {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+.ito-all-drafts-row textarea {
+  width: 100%;
+  resize: vertical;
+}
+.ito-all-drafts-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--size-4-2);
+}

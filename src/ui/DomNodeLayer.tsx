@@ -138,7 +138,7 @@ export interface DomNodeLayerProps {
   ) => void;
   readonly inlineSplitTriggerRef?: MutableRefObject<((event: GuardableKeyEvent) => boolean) | null>;
   readonly onCancelEdit: () => void;
-  readonly onDiscardEdit: (unsavedValue: string) => void;
+  readonly onDiscardEdit: (session: EditingSession, unsavedValue: string) => void;
   readonly onToggleTask: (nodeId: string) => void;
   readonly onToggleTagFilter?: (tag: string) => void;
   readonly onStartNodeDrag?: (
@@ -346,7 +346,7 @@ export function DomNodeLayer({
                 }
                 splitTriggerRef={inlineSplitTriggerRef}
                 onCancel={onCancelEdit}
-                onDiscard={onDiscardEdit}
+                onDiscard={(value) => onDiscardEdit(activeEditingSession, value)}
               />
             ) : (
               <div className="ito-node-row">
