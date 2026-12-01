@@ -183,15 +183,20 @@ describe('heading emphasis stripping (security-hardening TEST-03)', () => {
     return { doc: res.document, id: node.id };
   };
 
-  // The subpath index is cached per document, so every sample parses a fresh one.
-  const resolveFresh = (heading: string) => () => {
-    resolveTopicBySubpath(headingDoc(heading).doc, 'missing');
+  // Each sample measures the first lookup on a distinct, already parsed document.
+  const measureFirstLookup = (heading: string): number => {
+    const docs = Array.from({ length: 3 }, () => headingDoc(heading).doc);
+    let sample = 0;
+    return medianMs(() => { resolveTopicBySubpath(docs[sample++]!, 'missing'); }, docs.length);
   };
 
   for (const unit of ['**a ', '~~a ', '__a ']) {
     it(`resolves a 100 KB unclosed ${unit.trim()} heading in linear time`, () => {
-      resolveFresh(repeatTo(unit, 4 * KB))();
-      expect(medianMs(resolveFresh(repeatTo(unit, 100 * KB)))).toBeLessThan(50);
+      measureFirstLookup(repeatTo(unit, 4 * KB));
+      const small = measureFirstLookup(repeatTo(unit, 25 * KB));
+      const large = measureFirstLookup(repeatTo(unit, 100 * KB));
+      expect(large).toBeLessThan(50);
+      expect(large / Math.max(small, 2)).toBeLessThanOrEqual(6);
     });
   }
 
@@ -212,7 +217,7 @@ describe('heading emphasis stripping (security-hardening TEST-03)', () => {
 
     // Large nested input also stays well within linear time budget.
     const deep = `${'**'.repeat(5000)}core${'**'.repeat(5000)}`;
-    expect(medianMs(resolveFresh(deep))).toBeLessThan(50);
+    expect(measureFirstLookup(deep)).toBeLessThan(50);
   });
 
   it('handles short marker-only inputs and never pairs emphasis across line terminators', () => {

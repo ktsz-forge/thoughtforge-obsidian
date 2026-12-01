@@ -7,7 +7,12 @@ const WORD = /[\p{L}\p{N}]/u;
 
 function wordAt(text: string, pos: number): boolean {
   const point = text.codePointAt(pos);
-  return point !== undefined && WORD.test(String.fromCodePoint(point));
+  if (point === undefined) return false;
+  if (point < 128) {
+    return (point >= 48 && point <= 57) || (point >= 65 && point <= 90) ||
+      (point >= 97 && point <= 122);
+  }
+  return WORD.test(String.fromCodePoint(point));
 }
 
 function wordBefore(text: string, pos: number): boolean {
@@ -27,14 +32,15 @@ function stripDoubleMarkers(text: string, underscores: boolean): string {
     // The lookup starts after the first content character. A line break
     // there excludes any closer further to the right.
     const j = i + 3;
-    if (/[\n\r\u2028\u2029]/.test(text[j] ?? '')) nearest.clear();
+    const code = text.charCodeAt(j);
+    if (code === 10 || code === 13 || code === 0x2028 || code === 0x2029) nearest.clear();
     const mark = text[j];
     if (mark && (underscores ? mark === '_' : mark === '*' || mark === '~') &&
         text[j + 1] === mark && !/\s/.test(text[j - 1]!) &&
         (!underscores || (text[j - 1] !== '_' && !wordAt(text, j + 2)))) {
       nearest.set(mark, j);
     }
-    if (ch !== text[i + 1] || i + 2 >= text.length || /\s/.test(text[i + 2]!) ||
+    if (!nearest.size || ch !== text[i + 1] || i + 2 >= text.length || /\s/.test(text[i + 2]!) ||
         (underscores && (text[i + 2] === '_' || wordBefore(text, i)))) continue;
     ends[i] = nearest.get(ch) ?? 0;
   }
@@ -56,7 +62,17 @@ function stripNonCodeFormatting(chunk: string): string {
     .replace(/(?<![\p{L}\p{N}])_([^\s_](?:[^_\n\r\u2028\u2029]*[^\s_])?)_(?![\p{L}\p{N}])/gu, '$1');
 }
 
+function stripFormattingLayers(text: string): string {
+  let stripped = stripNonCodeFormatting(text);
+  for (let pass = 1; stripped !== text && pass < MAX_FORMATTING_PASSES; pass++) {
+    text = stripped;
+    stripped = stripNonCodeFormatting(text);
+  }
+  return stripped;
+}
+
 function stripInlineFormatting(raw: string): string {
+  if (!/[\\`\uE000]/.test(raw)) return stripFormattingLayers(raw);
   // Mask code, escaped punctuation and any literal marker in the same ordered list.
   // Each marker in the formatted string therefore restores exactly one original segment.
   const marker = '\uE000';
@@ -110,11 +126,7 @@ function stripInlineFormatting(raw: string): string {
     i += 1;
   }
 
-  let stripped = stripNonCodeFormatting(masked);
-  for (let pass = 1; stripped !== masked && pass < MAX_FORMATTING_PASSES; pass++) {
-    masked = stripped;
-    stripped = stripNonCodeFormatting(masked);
-  }
+  const stripped = stripFormattingLayers(masked);
   let index = 0;
   return stripped.replaceAll(marker, () => protectedText[index++]!);
 }
