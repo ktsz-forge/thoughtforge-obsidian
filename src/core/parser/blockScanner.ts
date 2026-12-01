@@ -70,7 +70,7 @@ function getHtmlClosingDelimiter(line: string): string | null {
   if (/^<![A-Z]/i.test(trimmed)) return '>';
   return null;
 }
-const TABLE_SEP_RE = /^[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*$/;
+const TABLE_SEP_RE = /^[ \t]*(?:\|[ \t]*)?:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+(?:\|[ \t]*)?$/;
 const TABLE_SINGLE_COL_SEP_RE = /^[ \t]*\|[ \t]*:?-{3,}:?[ \t]*\|[ \t]*$/;
 const YAML_KEY_LINE_RE = /^[ \t]*[^:#\s][^:]*:[ \t]*(?:.*)?$/;
 const YAML_LIST_LINE_RE = /^[ \t]*-[ \t]/;

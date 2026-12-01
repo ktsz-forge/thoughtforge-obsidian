@@ -1,5 +1,5 @@
 import type { TopicNode } from '../model';
-import { findCodeSpanEnd, parseMarkdownLinkOrImageAt } from '../parser/inlineMarkdown';
+import { InlineScanIndex } from '../parser/inlineMarkdown';
 
 export interface ImageEmbedRef {
   /** Decoded safe relative vault path (e.g. "assets/diagram.png"). */
@@ -94,6 +94,7 @@ export function extractImageEmbeds(text: string): readonly ImageEmbedRef[] {
     });
   };
 
+  const index = new InlineScanIndex(text);
   let i = 0;
   while (i < text.length) {
     const ch = text[i];
@@ -106,7 +107,7 @@ export function extractImageEmbeds(text: string): readonly ImageEmbedRef[] {
 
     // CommonMark code span of arbitrary backtick length (`...`, ``...`...``, ```...```)
     if (ch === '`') {
-      const codeEnd = findCodeSpanEnd(text, i);
+      const codeEnd = index.codeEnd(i);
       if (codeEnd !== null) {
         i = codeEnd;
         continue;
@@ -120,8 +121,8 @@ export function extractImageEmbeds(text: string): readonly ImageEmbedRef[] {
 
     // Obsidian wiki embed: ![[target|meta]]
     if (ch === '!' && text[i + 1] === '[' && text[i + 2] === '[') {
-      const closeIdx = text.indexOf(']]', i + 3);
-      if (closeIdx > i + 3 && !text.slice(i + 3, closeIdx).includes('\n')) {
+      const closeIdx = index.wikiEnd(i + 3, true);
+      if (closeIdx > i + 3) {
         const inner = text.slice(i + 3, closeIdx);
         const parts = inner.split('|');
         const rawTargetWithHash = (parts[0] ?? '').trim();
@@ -152,7 +153,7 @@ export function extractImageEmbeds(text: string): readonly ImageEmbedRef[] {
 
     // CommonMark Markdown image: ![alt](pic(1).png) or ![alt](<pic one.png>)
     if (ch === '!' && text[i + 1] === '[' && text[i + 2] !== '[') {
-      const parsed = parseMarkdownLinkOrImageAt(text, i);
+      const parsed = index.link(i);
       if (parsed !== null && parsed.isImage) {
         pushUnique(parsed.rawTarget, parsed.label.trim(), true);
         i = parsed.end;

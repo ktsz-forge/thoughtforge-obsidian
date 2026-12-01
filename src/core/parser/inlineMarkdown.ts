@@ -14,166 +14,140 @@ export type InlineMarkdownToken =
   | { readonly kind: 'mdlink'; readonly raw: string; readonly rawTarget: string; readonly label: string }
   | { readonly kind: 'url'; readonly raw: string };
 
-/**
- * Finds the end index (exclusive) of a CommonMark inline code span starting at `start`
- * (where `text[start] === '`'`). Matches the exact closing run of `tickCount` backticks
- * per CommonMark §6.1 so multi-backtick spans containing shorter backtick runs
- * (e.g. `` ``code ` with ![[pic.png]]`` ``) are scanned accurately.
- */
-export function findCodeSpanEnd(text: string, start: number): number | null {
-  let tickEnd = start;
-  while (tickEnd < text.length && text[tickEnd] === '`') {
-    tickEnd += 1;
-  }
-  const tickCount = tickEnd - start;
-  let i = tickEnd;
-  while (i < text.length) {
-    if (text[i] === '`') {
-      let runEnd = i;
-      while (runEnd < text.length && text[runEnd] === '`') {
-        runEnd += 1;
+// Each table describes the result of scanning a suffix. Build it only when a
+// matching construct is requested, then reuse it for every candidate in the input.
+export class InlineScanIndex {
+  private ticks?: Int32Array;
+  private labels?: Int32Array;
+  private destinations?: Int32Array;
+  private readonly stops = new Map<string, Int32Array>();
+
+  constructor(private readonly text: string) {}
+
+  codeEnd(start: number): number | null {
+    if (!this.ticks) {
+      const ends = new Int32Array(this.text.length);
+      const nextByLength = new Map<number, number>();
+      let end = this.text.length;
+      while (end > 0) {
+        if (this.text[end - 1] !== '`') {
+          end--;
+          continue;
+        }
+        let begin = end;
+        while (begin > 0 && this.text[begin - 1] === '`') {
+          begin--;
+          ends[begin] = nextByLength.get(end - begin) ?? -end;
+        }
+        nextByLength.set(end - begin, end);
+        end = begin;
       }
-      if (runEnd - i === tickCount) {
-        return runEnd;
-      }
-      i = runEnd;
-      continue;
+      this.ticks = ends;
     }
-    i += 1;
+    const end = this.ticks[start] ?? 0;
+    return end > 0 ? end : null;
   }
-  return null;
+
+  // At a nested opener, jump over its already-computed matching closer.
+  // The entry at every offset is valid even after an escape or code-span jump.
+  private balancedStops(label: boolean): Int32Array {
+    const text = this.text;
+    const n = text.length;
+    const stops = new Int32Array(n + 1);
+    stops[n] = n;
+    const open = label ? '[' : '(';
+    const close = label ? ']' : ')';
+    for (let i = n - 1; i >= 0; i--) {
+      const ch = text[i];
+      if (ch === close || (!label && /[ \t\n\r]/.test(ch!))) {
+        stops[i] = i;
+      } else if (ch === open) {
+        const end = stops[i + 1]!;
+        stops[i] = text[end] === close ? stops[end + 1]! : n;
+        // An unclosed nested destination must fail, including at whitespace.
+      } else if (ch === '\\' && i + 1 < n) {
+        stops[i] = stops[i + 2]!;
+      } else if (label && ch === '`') {
+        this.codeEnd(i);
+        stops[i] = stops[Math.abs(this.ticks![i]!)]!;
+      } else {
+        stops[i] = stops[i + 1]!;
+      }
+    }
+    return stops;
+  }
+
+  private nextStop(start: number, kind: string): number {
+    let stops = this.stops.get(kind);
+    if (!stops) {
+      const text = this.text;
+      stops = new Int32Array(text.length + 1);
+      stops[text.length] = text.length;
+      for (let i = text.length - 1; i >= 0; i--) {
+        const ch = text[i];
+        let next = i + 1;
+        let hit: boolean;
+        switch (kind) {
+          case 'nonblank': hit = !/\s/.test(ch!); break;
+          case 'spaces': hit = ch !== ' ' && ch !== '\t'; break;
+          case 'wiki': hit = ch === '[' || ch === ']' || ch === '\n'; break;
+          case 'embed': hit = ch === '\n' || (ch === ']' && text[i + 1] === ']'); break;
+          default:
+            hit = ch === kind || ch === '\n';
+            if (ch === '\\' && next < text.length) next++;
+        }
+        stops[i] = hit ? i : stops[next]!;
+      }
+      this.stops.set(kind, stops);
+    }
+    return stops[start]!;
+  }
+
+  wikiEnd(start: number, embed: boolean): number {
+    const end = this.nextStop(start, embed ? 'embed' : 'wiki');
+    return end > start && this.text.startsWith(']]', end) ? end : -1;
+  }
+
+  link(start: number): ParsedMarkdownInlineLink | null {
+    const text = this.text;
+    const isImage = text[start] === '!';
+    const open = isImage ? start + 1 : start;
+    if (text[open] !== '[' || text[open + 1] === '[' || (!isImage && text[start - 1] === '!')) return null;
+    this.labels ??= this.balancedStops(true);
+    const close = this.labels[open + 1]!;
+    if (text[close] !== ']' || text[close + 1] !== '(') return null;
+    let from = this.nextStop(close + 2, 'spaces');
+    const angle = text[from] === '<';
+    let to: number;
+    if (angle) {
+      to = this.nextStop(++from, '>');
+      if (text[to] !== '>') return null;
+    } else {
+      this.destinations ??= this.balancedStops(false);
+      to = this.destinations[from]!;
+    }
+    let end = this.nextStop(angle ? to + 1 : to, 'spaces');
+    const quote = text[end];
+    if (quote === '"' || quote === "'") {
+      const quoteEnd = this.nextStop(end + 1, quote);
+      if (text[quoteEnd] !== quote) return null;
+      end = this.nextStop(quoteEnd + 1, 'spaces');
+    }
+    if (text[end] !== ')' || from === to) return null;
+    if (/\s/.test(text[from]!) && this.nextStop(from, 'nonblank') >= to) return null;
+    const target = text.slice(from, to);
+    const rawTarget = target.replace(angle ? /\\([<>\\])/g : /\\([()\\])/g, '$1');
+    return { end: end + 1, isImage, label: text.slice(open + 1, close), rawTarget };
+  }
 }
 
-/**
- * Parses a CommonMark inline link `[label](dest "title")` or image `![alt](dest "title")`
- * starting at `start`. Supports both angle-bracketed destinations (`<Plan One.md>`) and
- * balanced parentheses inside bare destinations (`Plan(1).md`, `pic(1).png`), while
- * excluding wikilinks `[[...]]` and wiki embeds `![[...]]`.
- */
-export function parseMarkdownLinkOrImageAt(
-  text: string,
-  start: number,
-): ParsedMarkdownInlineLink | null {
-  let isImage = false;
-  let bracketContentStart: number;
+// One-off entry points. Scanners with multiple candidates share an InlineScanIndex.
+export function findCodeSpanEnd(text: string, start: number): number | null {
+  return new InlineScanIndex(text).codeEnd(start);
+}
 
-  if (text[start] === '!' && text[start + 1] === '[') {
-    if (text[start + 2] === '[') {
-      return null;
-    }
-    isImage = true;
-    bracketContentStart = start + 2;
-  } else if (text[start] === '[') {
-    if (text[start + 1] === '[' || (start > 0 && text[start - 1] === '!')) {
-      return null;
-    }
-    bracketContentStart = start + 1;
-  } else {
-    return null;
-  }
-
-  let i = bracketContentStart;
-  let bracketDepth = 1;
-  while (i < text.length && bracketDepth > 0) {
-    const ch = text[i];
-    if (ch === '`') {
-      const end = findCodeSpanEnd(text, i);
-      if (end !== null) {
-        i = end;
-      } else {
-        while (text[i] === '`') i += 1;
-      }
-      continue;
-    }
-    if (ch === '\\' && i + 1 < text.length) {
-      i += 2;
-      continue;
-    }
-    if (ch === '[') bracketDepth += 1;
-    else if (ch === ']') bracketDepth -= 1;
-    i += 1;
-  }
-  if (bracketDepth !== 0 || text[i] !== '(') {
-    return null;
-  }
-  const label = text.slice(bracketContentStart, i - 1);
-  i += 1; // skip '('
-
-  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) {
-    i += 1;
-  }
-  if (i >= text.length) {
-    return null;
-  }
-
-  let rawTarget = '';
-  if (text[i] === '<') {
-    // CommonMark angle-bracketed destination: allows spaces & parentheses until unescaped '>'
-    i += 1;
-    const destStart = i;
-    while (i < text.length && text[i] !== '>' && text[i] !== '\n') {
-      if (text[i] === '\\' && i + 1 < text.length) {
-        i += 2;
-        continue;
-      }
-      i += 1;
-    }
-    if (text[i] !== '>') return null;
-    rawTarget = text.slice(destStart, i).replace(/\\([<>\\])/g, '$1');
-    i += 1; // skip '>'
-  } else {
-    // CommonMark bare destination: allows balanced parentheses e.g. Plan(1).md, pic(1).png
-    const destStart = i;
-    let parenDepth = 0;
-    while (i < text.length) {
-      const ch = text[i];
-      if (ch === '\\' && i + 1 < text.length) {
-        i += 2;
-        continue;
-      }
-      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
-        break;
-      }
-      if (ch === '(') {
-        parenDepth += 1;
-      } else if (ch === ')') {
-        if (parenDepth === 0) break;
-        parenDepth -= 1;
-      }
-      i += 1;
-    }
-    if (parenDepth !== 0) return null;
-    rawTarget = text.slice(destStart, i).replace(/\\([()\\])/g, '$1');
-  }
-
-  if (rawTarget.trim().length === 0) {
-    return null;
-  }
-
-  // Skip optional whitespace and optional quoted title before closing ')'
-  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) {
-    i += 1;
-  }
-  if (text[i] === '"' || text[i] === "'") {
-    const quote = text[i];
-    i += 1;
-    while (i < text.length && text[i] !== quote && text[i] !== '\n') {
-      if (text[i] === '\\' && i + 1 < text.length) {
-        i += 2;
-        continue;
-      }
-      i += 1;
-    }
-    if (text[i] !== quote) return null;
-    i += 1;
-    while (i < text.length && (text[i] === ' ' || text[i] === '\t')) {
-      i += 1;
-    }
-  }
-  if (text[i] !== ')') {
-    return null;
-  }
-  return { end: i + 1, isImage, label, rawTarget };
+export function parseMarkdownLinkOrImageAt(text: string, start: number): ParsedMarkdownInlineLink | null {
+  return new InlineScanIndex(text).link(start);
 }
 
 /**
@@ -184,6 +158,7 @@ export function parseMarkdownLinkOrImageAt(
 export function tokenizeInlineMarkdown(text: string): readonly InlineMarkdownToken[] {
   if (text.length === 0) return [];
   const tokens: InlineMarkdownToken[] = [];
+  const index = new InlineScanIndex(text);
   let plainBuf = '';
 
   const flushPlain = (): void => {
@@ -206,7 +181,7 @@ export function tokenizeInlineMarkdown(text: string): readonly InlineMarkdownTok
 
     // Inline code span of arbitrary backtick length
     if (ch === '`') {
-      const codeEnd = findCodeSpanEnd(text, i);
+      const codeEnd = index.codeEnd(i);
       if (codeEnd !== null) {
         flushPlain();
         tokens.push({ kind: 'code', raw: text.slice(i, codeEnd) });
@@ -222,8 +197,8 @@ export function tokenizeInlineMarkdown(text: string): readonly InlineMarkdownTok
 
     // Obsidian wiki embed ![[...]]
     if (ch === '!' && text[i + 1] === '[' && text[i + 2] === '[') {
-      const closeIdx = text.indexOf(']]', i + 3);
-      if (closeIdx > i + 3 && !text.slice(i + 3, closeIdx).includes('\n')) {
+      const closeIdx = index.wikiEnd(i + 3, true);
+      if (closeIdx > i + 3) {
         flushPlain();
         tokens.push({ kind: 'wikiembed', raw: text.slice(i, closeIdx + 2) });
         i = closeIdx + 2;
@@ -233,7 +208,7 @@ export function tokenizeInlineMarkdown(text: string): readonly InlineMarkdownTok
 
     // CommonMark image ![alt](dest)
     if (ch === '!' && text[i + 1] === '[' && text[i + 2] !== '[') {
-      const parsed = parseMarkdownLinkOrImageAt(text, i);
+      const parsed = index.link(i);
       if (parsed !== null && parsed.isImage) {
         flushPlain();
         tokens.push({ kind: 'mdimage', raw: text.slice(i, parsed.end) });
@@ -244,7 +219,7 @@ export function tokenizeInlineMarkdown(text: string): readonly InlineMarkdownTok
 
     // Obsidian wikilink [[target]] or [[target|alias]] (never preceded by '!')
     if (ch === '[' && text[i + 1] === '[' && (i === 0 || text[i - 1] !== '!')) {
-      const closeIdx = text.indexOf(']]', i + 2);
+      const closeIdx = index.wikiEnd(i + 2, false);
       if (closeIdx > i + 2) {
         const inner = text.slice(i + 2, closeIdx);
         if (!inner.includes('\n') && !inner.includes('[') && !inner.includes(']')) {
@@ -265,7 +240,7 @@ export function tokenizeInlineMarkdown(text: string): readonly InlineMarkdownTok
 
     // CommonMark link [label](dest) (never preceded by '!')
     if (ch === '[' && text[i + 1] !== '[' && (i === 0 || text[i - 1] !== '!')) {
-      const parsed = parseMarkdownLinkOrImageAt(text, i);
+      const parsed = index.link(i);
       if (parsed !== null && !parsed.isImage) {
         flushPlain();
         tokens.push({
@@ -289,7 +264,8 @@ export function tokenizeInlineMarkdown(text: string): readonly InlineMarkdownTok
       while (end < text.length && !/[\s<>()]/.test(text[end] ?? '')) {
         end += 1;
       }
-      const rawUrl = text.slice(i, end).replace(/[.,;:!?]+$/, '');
+      while (end > i && /[.,;:!?]/.test(text[end - 1]!)) end--;
+      const rawUrl = text.slice(i, end);
       if (rawUrl.length > 0) {
         flushPlain();
         tokens.push({ kind: 'url', raw: rawUrl });

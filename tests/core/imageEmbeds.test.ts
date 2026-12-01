@@ -128,3 +128,8 @@ describe('imageEmbeds (M4-b safe embed extraction & layout reservation)', () => 
     expect(extractNodeImageEmbeds(root)).toEqual([{ target: 'pic.png', alt: 'pic.png' }]);
   });
 });
+
+it('recognizes the next image after an empty wiki embed and code inside an image label', () => {
+  expect(extractImageEmbeds('![[]]unused.png]] ![one `]` two](img(1).png)'))
+    .toEqual([{ target: 'img(1).png', alt: 'one `]` two' }]);
+});
