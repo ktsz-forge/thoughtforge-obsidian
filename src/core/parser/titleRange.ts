@@ -1,5 +1,5 @@
 import type { OffsetRange, TopicLink } from '../model';
-import { tokenizeInlineMarkdown } from './inlineMarkdown';
+import { tokenizeInlineMarkdown, type InlineMarkdownToken } from './inlineMarkdown';
 
 export interface ParsedTitleParts {
   readonly titleRaw: string;
@@ -11,8 +11,10 @@ export interface ParsedTitleParts {
 }
 
 const TASK_PREFIX_RE = /^(\[[^[\]]\][ \t]+)/;
-const BLOCK_ID_SUFFIX_RE = /([ \t]+\^[a-zA-Z0-9-]+)[ \t]*$/;
-const CLOSING_ATX_HASHES_RE = /[ \t]+#+[ \t]*$/;
+function skipSpaceLeft(text: string, start: number, end: number): number {
+  while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t')) end--;
+  return end;
+}
 
 /**
  * Extracts editable title range while protecting task markers ("[ ] ", "[x] ")
@@ -28,11 +30,11 @@ export function parseTitleParts(
   let contentEnd = lineText.length;
 
   if (isHeading) {
-    const rawSlice = lineText.slice(contentStart, contentEnd);
-    const closingMatch = CLOSING_ATX_HASHES_RE.exec(rawSlice);
-    if (closingMatch && closingMatch.index !== undefined) {
-      contentEnd = contentStart + closingMatch.index;
-    }
+    const end = skipSpaceLeft(lineText, contentStart, contentEnd);
+    let pos = end;
+    while (pos > contentStart && lineText[pos - 1] === '#') pos--;
+    const before = skipSpaceLeft(lineText, contentStart, pos);
+    if (pos < end && before < pos) contentEnd = before;
   }
 
   let preservedPrefix = '';
@@ -46,26 +48,21 @@ export function parseTitleParts(
   }
 
   let preservedBlockId: string | null = null;
-  const sliceBeforeBlockId = lineText.slice(contentStart, contentEnd);
-  const blockIdMatch = BLOCK_ID_SUFFIX_RE.exec(sliceBeforeBlockId);
-  if (blockIdMatch && blockIdMatch[1] !== undefined) {
-    preservedBlockId = blockIdMatch[1].trim();
-    contentEnd = contentStart + blockIdMatch.index;
-  }
-
-  // Trim trailing whitespace outside the editable range.
-  while (contentEnd > contentStart) {
-    const ch = lineText[contentEnd - 1];
-    if (ch === ' ' || ch === '\t') {
-      contentEnd -= 1;
-    } else {
-      break;
+  contentEnd = skipSpaceLeft(lineText, contentStart, contentEnd);
+  let pos = contentEnd;
+  while (pos > contentStart && /[a-zA-Z0-9-]/.test(lineText[pos - 1]!)) pos--;
+  if (pos < contentEnd && pos > contentStart && lineText[pos - 1] === '^') {
+    const before = skipSpaceLeft(lineText, contentStart, pos - 1);
+    if (before < pos - 1) {
+      preservedBlockId = lineText.slice(pos - 1, contentEnd);
+      contentEnd = before;
     }
   }
 
   const titleRaw = lineText.slice(contentStart, contentEnd);
-  const links = extractTitleLinks(titleRaw);
-  const displayTitle = formatDisplayTitle(titleRaw);
+  const tokens = tokenizeInlineMarkdown(titleRaw);
+  const links = linksFromTokens(tokens);
+  const displayTitle = displayFromTokens(tokens);
 
   return {
     titleRaw,
@@ -81,8 +78,12 @@ export function parseTitleParts(
 }
 
 export function extractTitleLinks(titleRaw: string): readonly TopicLink[] {
+  return linksFromTokens(tokenizeInlineMarkdown(titleRaw));
+}
+
+function linksFromTokens(tokens: readonly InlineMarkdownToken[]): readonly TopicLink[] {
   const links: TopicLink[] = [];
-  for (const token of tokenizeInlineMarkdown(titleRaw)) {
+  for (const token of tokens) {
     if (token.kind === 'wikilink') {
       links.push({ kind: 'wikilink', target: token.target, label: token.label });
     } else if (token.kind === 'mdlink') {
@@ -95,8 +96,12 @@ export function extractTitleLinks(titleRaw: string): readonly TopicLink[] {
 }
 
 export function formatDisplayTitle(titleRaw: string): string {
+  return displayFromTokens(tokenizeInlineMarkdown(titleRaw));
+}
+
+function displayFromTokens(tokens: readonly InlineMarkdownToken[]): string {
   let out = '';
-  for (const token of tokenizeInlineMarkdown(titleRaw)) {
+  for (const token of tokens) {
     if (token.kind === 'plain') {
       out += token.text;
     } else if (token.kind === 'wikilink' || token.kind === 'mdlink') {

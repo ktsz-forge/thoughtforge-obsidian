@@ -314,3 +314,12 @@ describe('parseMarkdownToMap', () => {
   });
 
 });
+
+it('keeps the link after a quoted backtick and excludes the block ID and closing hashes from the title', () => {
+  const result = parseMarkdownToMap('# [A](a.md "one ` tick") and [B](b.md)   ^ref   ###  ', 'Map');
+  if (result.status !== 'ok') throw new Error(result.detail);
+  const root = result.document.nodes.get(result.document.rootId)!;
+  expect(root.links.map(link => link.target)).toEqual(['a.md', 'b.md']);
+  expect(root.displayTitle).toBe('A and B');
+  expect(root.preservedBlockId).toBe('^ref');
+});

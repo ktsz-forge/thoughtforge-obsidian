@@ -338,3 +338,10 @@ describe('topicResolver (M4-a cursor-to-map & link subpath resolution)', () => {
   });
 
 });
+
+it('resolves consecutive single-character emphasis without crossing Unicode word boundaries', () => {
+  const doc = parseOk('# Map\n## **a** and **b**\n## 𠮷__bar__𠮷');
+  const headings = [...doc.nodes.values()];
+  expect(resolveTopicBySubpath(doc, '#a and b')).toBe(headings.find(n => n.titleRaw.startsWith('**a'))?.id);
+  expect(resolveTopicBySubpath(doc, '#𠮷bar𠮷')).toBeNull();
+});

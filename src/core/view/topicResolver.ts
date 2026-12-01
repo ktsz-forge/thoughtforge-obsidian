@@ -1,13 +1,59 @@
 import type { MindMapDocument, TopicNode } from '../model';
-import { findCodeSpanEnd } from '../parser/inlineMarkdown';
+import { InlineScanIndex } from '../parser/inlineMarkdown';
 import type { MapHistoryAnchor } from './navigationHistory';
 
+const MAX_FORMATTING_PASSES = 8;
+const WORD = /[\p{L}\p{N}]/u;
+
+function wordAt(text: string, pos: number): boolean {
+  const point = text.codePointAt(pos);
+  return point !== undefined && WORD.test(String.fromCodePoint(point));
+}
+
+function wordBefore(text: string, pos: number): boolean {
+  const last = text.charCodeAt(pos - 1);
+  const prev = text.charCodeAt(pos - 2);
+  return wordAt(text, last >= 0xdc00 && last <= 0xdfff && prev >= 0xd800 && prev <= 0xdbff ? pos - 2 : pos - 1);
+}
+
+// Index the first eligible closer on the same line for each possible opener.
+// Process stars and tildes together to preserve the order of the original matches.
+function stripDoubleMarkers(text: string, underscores: boolean): string {
+  if (underscores ? !text.includes('__') : !text.includes('**') && !text.includes('~~')) return text;
+  const ends = new Int32Array(text.length);
+  const nearest = new Map<string, number>();
+  for (let i = text.length - 1; i >= 0; i--) {
+    const ch = text[i]!;
+    // The lookup starts after the first content character. A line break
+    // there excludes any closer further to the right.
+    const j = i + 3;
+    if (/[\n\r\u2028\u2029]/.test(text[j] ?? '')) nearest.clear();
+    const mark = text[j];
+    if (mark && (underscores ? mark === '_' : mark === '*' || mark === '~') &&
+        text[j + 1] === mark && !/\s/.test(text[j - 1]!) &&
+        (!underscores || (text[j - 1] !== '_' && !wordAt(text, j + 2)))) {
+      nearest.set(mark, j);
+    }
+    if (ch !== text[i + 1] || i + 2 >= text.length || /\s/.test(text[i + 2]!) ||
+        (underscores && (text[i + 2] === '_' || wordBefore(text, i)))) continue;
+    ends[i] = nearest.get(ch) ?? 0;
+  }
+  const parts: string[] = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const end = ends[i]!;
+    if (!end) continue;
+    parts.push(text.slice(start, i), text.slice(i + 2, end));
+    start = end + 2;
+    i = start - 1;
+  }
+  return parts.length ? parts.join('') + text.slice(start) : text;
+}
+
 function stripNonCodeFormatting(chunk: string): string {
-  return chunk
-    .replace(/(\*\*|~~)([^\s](?:.*?[^\s])?)\1/g, '$2')
-    .replace(/(?<![\p{L}\p{N}])__([^\s_](?:.*?[^\s_])?)__(?![\p{L}\p{N}])/gu, '$1')
-    .replace(/\*([^\s*](?:[^*]*[^\s*])?)\*/g, '$1')
-    .replace(/(?<![\p{L}\p{N}])_([^\s_](?:[^_]*[^\s_])?)_(?![\p{L}\p{N}])/gu, '$1');
+  return stripDoubleMarkers(stripDoubleMarkers(chunk, false), true)
+    .replace(/\*([^\s*](?:[^*\n\r\u2028\u2029]*[^\s*])?)\*/g, '$1')
+    .replace(/(?<![\p{L}\p{N}])_([^\s_](?:[^_\n\r\u2028\u2029]*[^\s_])?)_(?![\p{L}\p{N}])/gu, '$1');
 }
 
 function stripInlineFormatting(raw: string): string {
@@ -16,6 +62,7 @@ function stripInlineFormatting(raw: string): string {
   const marker = '\uE000';
   const protectedText: string[] = [];
   let masked = '';
+  const scan = new InlineScanIndex(raw);
   let i = 0;
   while (i < raw.length) {
     const next = raw[i + 1];
@@ -32,7 +79,7 @@ function stripInlineFormatting(raw: string): string {
       continue;
     }
     if (raw[i] === '`') {
-      const end = findCodeSpanEnd(raw, i);
+      const end = scan.codeEnd(i);
       if (end !== null) {
         let tickEnd = i;
         while (tickEnd < end && raw[tickEnd] === '`') {
@@ -64,7 +111,7 @@ function stripInlineFormatting(raw: string): string {
   }
 
   let stripped = stripNonCodeFormatting(masked);
-  while (stripped !== masked) {
+  for (let pass = 1; stripped !== masked && pass < MAX_FORMATTING_PASSES; pass++) {
     masked = stripped;
     stripped = stripNonCodeFormatting(masked);
   }
