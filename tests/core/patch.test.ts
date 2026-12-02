@@ -814,6 +814,7 @@ describe('M2-c updateNote, reparent (D&D), and pasteBranch (copy/paste)', () => 
     const movedHeading = planAndValidatePatch(headingMd, headingDoc, 'Test', {
       type: 'reparent',
       guard: guardFor(headingDoc, branchA),
+      expectedRawText: headingMd,
       targetParentId: branchB.id,
       index: 1,
     });
@@ -842,6 +843,7 @@ describe('M2-c updateNote, reparent (D&D), and pasteBranch (copy/paste)', () => 
     const reparentList = planAndValidatePatch(listMd, listDoc, 'Test', {
       type: 'reparent',
       guard: guardFor(listDoc, alpha1),
+      expectedRawText: listMd,
       targetParentId: beta.id,
       index: 0,
     });
@@ -859,6 +861,7 @@ describe('M2-c updateNote, reparent (D&D), and pasteBranch (copy/paste)', () => 
     const cycle = planAndValidatePatch(listMd, listDoc, 'Test', {
       type: 'reparent',
       guard: guardFor(listDoc, alpha),
+      expectedRawText: listMd,
       targetParentId: alpha1a.id,
       index: 0,
     });
@@ -873,6 +876,7 @@ describe('M2-c updateNote, reparent (D&D), and pasteBranch (copy/paste)', () => 
     const mixedRej = planAndValidatePatch(mixedMd, mixedDoc, 'Test', {
       type: 'reparent',
       guard: guardFor(mixedDoc, head),
+      expectedRawText: mixedMd,
       targetParentId: item.id,
       index: 0,
     });
@@ -886,6 +890,7 @@ describe('M2-c updateNote, reparent (D&D), and pasteBranch (copy/paste)', () => 
     const sepMixedRej = planAndValidatePatch(sepMixedMd, sepMixedDoc, 'Test', {
       type: 'reparent',
       guard: guardFor(sepMixedDoc, headA),
+      expectedRawText: sepMixedMd,
       targetParentId: itemB.id,
       index: 0,
     });

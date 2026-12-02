@@ -699,6 +699,9 @@ export class MindMapView extends FileView {
       createElement(MindMapApp, {
         onLayoutCompute: this.recordLayoutCompute,
         filePath: activePath,
+        rawText: this.lastRenderedSnapshot?.path === activePath
+          ? this.lastRenderedSnapshot.rawText
+          : null,
         parseResult: this.parseResult,
         preferredSelection: this.lastCommandFocus,
         revealRequest: activeReveal,

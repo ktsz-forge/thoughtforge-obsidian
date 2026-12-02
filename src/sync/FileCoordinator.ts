@@ -243,6 +243,10 @@ export class FileCoordinator {
           throw new PatchAbortError(callbackGate.rejectCode, callbackGate.reason);
         }
 
+        if (command.type === 'reparent' && currentRaw !== command.expectedRawText) {
+          throw new PatchAbortError('stale-target', 'The Markdown changed during the drag.');
+        }
+
         const parsed = parseMarkdownToMap(currentRaw, fallbackTitle);
         if (parsed.status !== 'ok') {
           throw new PatchAbortError('blocked-document', parsed.detail);

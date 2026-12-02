@@ -62,6 +62,7 @@ import type {
   ResolvedNodeImage,
 } from '../sync/ports';
 import type { NodeThumbnailInfo } from './DomNodeLayer';
+import { isDragOriginCurrent, type DragOrigin } from './dragDrop';
 import {
   buildCommitRenameCommand,
   buildPatchGuard,
@@ -115,6 +116,7 @@ export interface MapRevealRequest {
 export interface MindMapAppProps {
   readonly onLayoutCompute?: () => void;
   readonly filePath: string;
+  readonly rawText: string | null;
   readonly parseResult: ParseResult;
   readonly preferredSelection?: { readonly doc: MindMapDocument; readonly nodeId: string } | null;
   readonly revealRequest?: MapRevealRequest | null;
@@ -191,6 +193,7 @@ function buildHistoryAnchor(doc: MindMapDocument, node: TopicNode): MapHistoryAn
 export function MindMapApp({
   onLayoutCompute,
   filePath,
+  rawText,
   parseResult,
   preferredSelection = null,
   revealRequest = null,
@@ -260,6 +263,8 @@ export function MindMapApp({
   filePathRef.current = filePath;
   const docRef = useRef(doc);
   docRef.current = doc;
+  const rawTextRef = useRef(rawText);
+  rawTextRef.current = rawText;
   const editingSessionRef = useRef(editingSession);
   editingSessionRef.current = editingSession;
   const viewportSizeRef = useRef<ViewportSize>({ width: 960, height: 640 });
@@ -1417,14 +1422,20 @@ export function MindMapApp({
   }, [doc, filePath, drafts, draftResolutions, selectNode]);
 
   const handleReparentNode = useCallback(
-    (nodeId: string, targetParentId: string, index: number) => {
-      if (!doc || !onDispatchCommand) return;
-      const node = doc.nodes.get(nodeId);
-      if (!node) return;
+    (origin: DragOrigin, targetParentId: string, index: number) => {
+      const current = isDragOriginCurrent(
+        origin,
+        filePathRef.current,
+        docRef.current,
+        rawTextRef.current,
+        onDispatchCommand !== undefined,
+      );
+      if (!current) return;
       void dispatchAndFocus(
         {
           type: 'reparent',
-          guard: buildPatchGuard(doc, node),
+          guard: origin.guard,
+          expectedRawText: origin.rawText,
           targetParentId,
           index,
         },
@@ -1433,7 +1444,7 @@ export function MindMapApp({
         true,
       );
     },
-    [doc, onDispatchCommand, dispatchAndFocus],
+    [onDispatchCommand, dispatchAndFocus],
   );
 
   const handleCopyBranch = useCallback(async (): Promise<void> => {
@@ -2148,6 +2159,8 @@ export function MindMapApp({
       <div className="ito-stage">
         <ViewportCanvas
           document={doc}
+          filePath={filePath}
+          rawText={rawText}
           layout={layout}
           camera={camera}
           selectedId={effectiveSelectedId}

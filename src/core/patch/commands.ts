@@ -46,6 +46,8 @@ export type SemanticCommand =
   | {
       readonly type: 'reparent';
       readonly guard: PatchGuard;
+      /** Exact Markdown captured at pointer-down for a drag operation. */
+      readonly expectedRawText: string;
       readonly targetParentId: string;
       readonly index: number;
     }
